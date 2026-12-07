@@ -19,9 +19,9 @@
   <br/>
 </div>
 
-> **Auth:** Bearer token starting with `tarun-` (e.g. `tarun-mysecretkey`)
+> **Auth:** `Authorization: Bearer <API_KEY>` or `x-api-key: <API_KEY>`, where `API_KEY` is a Worker secret you set (see [Deploy](#deploy))
 >
-> **Model:** `llama3.1-8B` (default)
+> **Model:** `llama3.1-8B` (default), with a hard **6,144-token context** (prompt + output)
 
 ---
 
@@ -39,7 +39,8 @@ This project is **unofficial** and not affiliated with chatjimmy.ai.
 
 ## ✨ Key Features
 
-- **Dual API compatibility** — OpenAI `/v1/chat/completions` + Anthropic `/v1/messages`
+- **API compatibility** — OpenAI `/v1/chat/completions`, OpenAI Responses `/v1/responses` (Codex CLI) and Anthropic `/v1/messages` (Claude Code)
+- **Context budget** — system prompt, tool schemas and history are compacted to fit the 6,144-token upstream context
 - **Streaming & non-streaming** — full SSE streaming support for both formats
 - **Tool calling** — translates OpenAI/Anthropic tool calls via `<tool_calls>` XML injection
 - **Think block stripping** — removes `<|think|>` blocks from responses
@@ -61,6 +62,7 @@ This project is **unofficial** and not affiliated with chatjimmy.ai.
 | `GET`  | `/v1/models`           | Available models              |
 | `POST` | `/v1/chat/completions` | OpenAI-compatible chat        |
 | `POST` | `/v1/messages`         | Anthropic-compatible messages |
+| `POST` | `/v1/responses`        | OpenAI Responses API (Codex)  |
 
 All endpoints support CORS and return JSON.
 
@@ -74,7 +76,7 @@ All endpoints support CORS and return JSON.
 
 ```bash
 curl https://jimmy.aikit.club/v1/chat/completions \
-  -H "Authorization: Bearer tarun-mykey" \
+  -H "Authorization: Bearer YOUR_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "llama3.1-8B",
@@ -89,7 +91,7 @@ curl https://jimmy.aikit.club/v1/chat/completions \
 import OpenAI from "openai";
 
 const client = new OpenAI({
-  apiKey: "tarun-mykey",
+  apiKey: "YOUR_API_KEY",
   baseURL: "https://jimmy.aikit.club/v1",
 });
 
@@ -107,7 +109,7 @@ console.log(response.choices[0].message.content);
 import Anthropic from "@anthropic-ai/sdk";
 
 const client = new Anthropic({
-  apiKey: "tarun-mykey",
+  apiKey: "YOUR_API_KEY",
   baseURL: "https://jimmy.aikit.club",
 });
 
@@ -126,7 +128,7 @@ console.log(message.content[0].text);
 const res = await fetch("https://jimmy.aikit.club/v1/chat/completions", {
   method: "POST",
   headers: {
-    Authorization: "Bearer tarun-mykey",
+    Authorization: "Bearer YOUR_API_KEY",
     "Content-Type": "application/json",
   },
   body: JSON.stringify({
@@ -151,7 +153,7 @@ console.log(data.choices[0].message.content);
 const response = await fetch("https://jimmy.aikit.club/v1/chat/completions", {
   method: "POST",
   headers: {
-    Authorization: "Bearer tarun-mykey",
+    Authorization: "Bearer YOUR_API_KEY",
     "Content-Type": "application/json",
   },
   body: JSON.stringify({
@@ -185,7 +187,7 @@ while (true) {
 
 ```bash
 curl https://jimmy.aikit.club/v1/chat/completions \
-  -H "Authorization: Bearer tarun-mykey" \
+  -H "Authorization: Bearer YOUR_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "llama3.1-8B",
@@ -200,7 +202,7 @@ curl https://jimmy.aikit.club/v1/chat/completions \
 const res = await fetch("https://jimmy.aikit.club/v1/chat/completions", {
   method: "POST",
   headers: {
-    Authorization: "Bearer tarun-mykey",
+    Authorization: "Bearer YOUR_API_KEY",
     "Content-Type": "application/json",
   },
   body: JSON.stringify({
@@ -252,7 +254,7 @@ The proxy supports OpenAI and Anthropic tool calling formats. Tools are injected
 
 ```bash
 curl https://jimmy.aikit.club/v1/chat/completions \
-  -H "Authorization: Bearer tarun-mykey" \
+  -H "Authorization: Bearer YOUR_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "llama3.1-8B",
@@ -278,7 +280,7 @@ curl https://jimmy.aikit.club/v1/chat/completions \
 
 ```bash
 curl https://jimmy.aikit.club/v1/messages \
-  -H "Authorization: Bearer tarun-mykey" \
+  -H "Authorization: Bearer YOUR_API_KEY" \
   -H "Content-Type: application/json" \
   -H "anthropic-version: 2023-06-01" \
   -d '{
@@ -305,7 +307,7 @@ curl https://jimmy.aikit.club/v1/messages \
 const res = await fetch("https://jimmy.aikit.club/v1/chat/completions", {
   method: "POST",
   headers: {
-    Authorization: "Bearer tarun-mykey",
+    Authorization: "Bearer YOUR_API_KEY",
     "Content-Type": "application/json",
   },
   body: JSON.stringify({
@@ -347,7 +349,7 @@ if (msg.tool_calls) {
 const res = await fetch("https://jimmy.aikit.club/v1/messages", {
   method: "POST",
   headers: {
-    Authorization: "Bearer tarun-mykey",
+    Authorization: "Bearer YOUR_API_KEY",
     "Content-Type": "application/json",
     "anthropic-version": "2023-06-01",
   },
@@ -395,8 +397,8 @@ Client Request (OpenAI or Anthropic format)
   ▼
 ┌──────────────────────────────┐
 │  Auth Check                   │
-│  Bearer token must start      │
-│  with "tarun-"                │
+│  Bearer / x-api-key must      │
+│  equal the API_KEY secret     │
 └──────────────┬───────────────┘
                │
                ▼
@@ -459,6 +461,16 @@ npm install
 npm run dev
 ```
 
+### API key
+
+Requests are rejected until an `API_KEY` secret exists:
+
+```bash
+npx wrangler secret put API_KEY
+```
+
+For local development put `API_KEY=...` in `.dev.vars` (git-ignored).
+
 ### Production
 
 ```bash
@@ -476,7 +488,9 @@ All configuration is via constants at the top of `chatjimmy.js`:
 | `DEFAULT_MODEL`          | `llama3.1-8B` | Default model when none specified |
 | `DEFAULT_TOP_K`          | `8`           | Default top_k sampling parameter  |
 | `DEFAULT_TIMEOUT_MS`     | `30000`       | Upstream request timeout (30s)    |
-| `DEFAULT_MAX_BODY_BYTES` | `64000`       | Max request body size             |
+| `DEFAULT_MAX_BODY_BYTES` | `1000000`     | Max request body size             |
+| `CONTEXT_TOKENS`         | `6144`        | Upstream context (prompt + output) |
+| `OUTPUT_RESERVE_TOKENS`  | `1280`        | Tokens kept free for the reply    |
 
 ---
 

@@ -1,7 +1,7 @@
 const DEFAULT_MODEL = 'llama3.1-8B';
 const DEFAULT_TOP_K = 8;
 const DEFAULT_TIMEOUT_MS = 30000;
-const DEFAULT_MAX_BODY_BYTES = 64000;
+const DEFAULT_MAX_BODY_BYTES = 1000000; // bodies are compacted to the 6144-token context anyway
 const BASE_URL = 'https://chatjimmy.ai';
 const CHAT_URL = `${BASE_URL}/api/chat`;
 const MODELS_URL = `${BASE_URL}/api/models`;
@@ -455,20 +455,6 @@ function normalizeAnthropicToolMessages(messages) {
    return normalized;
 }
 
-function buildToolReminderPrompt(toolsOrContext) {
-   const toolContext = toolsOrContext?.hasTools !== undefined ? toolsOrContext : buildToolContext(toolsOrContext);
-   if (!toolContext.hasTools) return '';
-   const names = toolContext.qwenNames.map(name => `"${name}"`).join(', ');
-   return [
-      '# Tool Reminder',
-      `Available qwen-safe tool names: ${names} (same definitions as before).`,
-      `Call tools using: ${TOOL_CALLS_START}[{"name":"...","arguments":{...}}]${TOOL_CALLS_END}`,
-      'These are proxy-parsed text markers, not native tools.',
-      'ONLY use these exact qwen-safe tool names. The proxy maps them back to client tool names.',
-      'IGNORE any other tool names from prior context.'
-   ].join('\n');
-}
-
 function buildToolSystemPrompt(toolsOrContext) {
    const toolContext = toolsOrContext?.hasTools !== undefined ? toolsOrContext : buildToolContext(toolsOrContext);
    if (!toolContext.hasTools) return '';
@@ -490,7 +476,7 @@ function buildToolSystemPrompt(toolsOrContext) {
       '',
       '## Available Tools',
       '```json',
-      JSON.stringify(defs, null, 2),
+      defs.map(def => JSON.stringify(def)).join('\n'),
       '```',
       '',
       '## How to Call a Tool',
@@ -503,7 +489,7 @@ function buildToolSystemPrompt(toolsOrContext) {
       '1. Use ONLY the exact tool names listed above.',
       '2. The "arguments" field MUST be a valid JSON object matching the tool parameter schema.',
       '3. Always include all required parameters.',
-      '4. You may call multiple tools at once by placing multiple objects in the same JSON array.',
+      '4. Call exactly ONE tool per response, then STOP and wait for its result. Never guess or invent a tool result.',
       '5. If no tool is needed, respond in plain text without tool_calls tags.',
       '6. NEVER wrap the tool call block inside markdown code fences.',
       '7. Output ONLY the tool_calls block when calling tools, no prose before or after.',
@@ -883,11 +869,204 @@ function applyToolCorrectionToJimmyRequest(upstreamRequest, issue, toolContext) 
    return retryRequest;
 }
 
+// ---- Context budget --------------------------------------------------------
+// The upstream llama3.1-8B has a hard 6144-token context (prompt + output).
+// When a request exceeds it, upstream returns an empty body instead of an
+// error, so every request is compacted to fit before it is sent.
+
+const CONTEXT_TOKENS = 6144;
+const CHARS_PER_TOKEN = 3.2;
+const OUTPUT_RESERVE_TOKENS = 1280;
+const MIN_OUTPUT_TOKENS = 256;
+const PROMPT_OVERHEAD_TOKENS = 160;
+const CLIENT_SYSTEM_MAX_CHARS = 2500;
+const TOOL_DESC_MAX_CHARS = 160;
+const MESSAGE_MAX_CHARS = 2400;
+
+function estimateTokens(text) {
+   return Math.ceil((text || '').length / CHARS_PER_TOKEN) + 4;
+}
+
+function clipMiddle(text, maxChars) {
+   text = text || '';
+   if (text.length <= maxChars) return text;
+   if (maxChars < 80) return text.slice(0, Math.max(0, maxChars));
+   const marker = '\n...[truncated]...\n';
+   const head = Math.floor((maxChars - marker.length) * 0.6);
+   const tail = maxChars - marker.length - head;
+   return text.slice(0, head) + marker + text.slice(text.length - tail);
+}
+
+function shortDescription(desc, max) {
+   if (typeof desc !== 'string') return '';
+   let d = desc.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+   const stop = d.search(/(?<=[.!?])\s/);
+   if (stop > 20 && stop < max) d = d.slice(0, stop);
+   return d.length > max ? d.slice(0, max - 1).trimEnd() + '…' : d;
+}
+
+// Keeps types, enums, nesting and required; drops per-field descriptions.
+function compactSchema(schema, depth = 0) {
+   if (!schema || typeof schema !== 'object') return schema;
+   const out = {};
+   if (schema.type) out.type = schema.type;
+   if (Array.isArray(schema.enum)) out.enum = schema.enum.slice(0, 8);
+   if (schema.type === 'array' && schema.items && typeof schema.items === 'object') {
+      out.items = depth >= 2 ? { type: schema.items.type || 'object' } : compactSchema(schema.items, depth + 1);
+   }
+   for (const key of ['anyOf', 'oneOf']) {
+      if (Array.isArray(schema[key]) && !out.type) {
+         out.type = schema[key].map(s => s && s.type).filter(Boolean).join('|') || 'any';
+      }
+   }
+   if (schema.properties && typeof schema.properties === 'object') {
+      const props = {};
+      for (const [name, value] of Object.entries(schema.properties)) {
+         props[name] = depth >= 2 ? { type: (value && value.type) || 'any' } : compactSchema(value, depth + 1);
+      }
+      out.properties = props;
+   }
+   if (Array.isArray(schema.required) && schema.required.length) out.required = schema.required;
+   return out;
+}
+
+function compactTools(tools) {
+   if (!Array.isArray(tools)) return tools;
+   return tools.map(tool => {
+      if (!tool || typeof tool !== 'object') return tool;
+      if (tool.type === 'function' && tool.function) {
+         return {
+            ...tool,
+            function: {
+               ...tool.function,
+               description: shortDescription(tool.function.description, TOOL_DESC_MAX_CHARS),
+               parameters: compactSchema(tool.function.parameters)
+            }
+         };
+      }
+      return {
+         ...tool,
+         description: shortDescription(tool.description, TOOL_DESC_MAX_CHARS),
+         input_schema: compactSchema(tool.input_schema || tool.parameters)
+      };
+   });
+}
+
+// Trims the system prompt and older messages so prompt + output fit the context.
+function fitJimmyRequest(request) {
+   if (!request || !Array.isArray(request.messages)) return request;
+   const chatOptions = { ...(request.chatOptions || {}) };
+   const requestedOut = typeof chatOptions.maxTokens === 'number' && chatOptions.maxTokens > 0
+      ? chatOptions.maxTokens
+      : OUTPUT_RESERVE_TOKENS;
+   const reserve = Math.max(MIN_OUTPUT_TOKENS, Math.min(requestedOut, OUTPUT_RESERVE_TOKENS));
+   const promptBudget = CONTEXT_TOKENS - reserve - PROMPT_OVERHEAD_TOKENS;
+
+   let systemPrompt = chatOptions.systemPrompt || '';
+   const maxSystemTokens = Math.floor(promptBudget * 0.7);
+   if (estimateTokens(systemPrompt) > maxSystemTokens) {
+      systemPrompt = clipMiddle(systemPrompt, Math.floor(maxSystemTokens * CHARS_PER_TOKEN));
+   }
+   let remaining = promptBudget - estimateTokens(systemPrompt);
+
+   const source = request.messages.map(m => ({
+      ...m,
+      content: clipMiddle(typeof m.content === 'string' ? m.content : String(m.content || ''), MESSAGE_MAX_CHARS)
+   }));
+   const kept = [];
+   for (let i = source.length - 1; i >= 0; i--) {
+      const cost = estimateTokens(source[i].content);
+      if (cost <= remaining) {
+         kept.unshift(source[i]);
+         remaining -= cost;
+      } else if (kept.length === 0) {
+         const chars = Math.max(200, Math.floor((remaining - 8) * CHARS_PER_TOKEN));
+         const clipped = { ...source[i], content: clipMiddle(source[i].content, chars) };
+         kept.unshift(clipped);
+         remaining -= estimateTokens(clipped.content);
+      } else {
+         break;
+      }
+   }
+
+   const firstUser = source.find(m => m.role === 'user');
+   if (firstUser && !kept.includes(firstUser) && kept.length < source.length && remaining > 120) {
+      const chars = Math.min(1200, Math.floor((remaining - 8) * CHARS_PER_TOKEN));
+      kept.unshift({
+         role: 'user',
+         content: '[Earlier conversation trimmed to fit context.] Original request:\n' + clipMiddle(firstUser.content, chars)
+      });
+      remaining -= estimateTokens(kept[0].content);
+   }
+   while (kept.length > 1 && kept[0].role === 'assistant') kept.shift();
+
+   chatOptions.systemPrompt = systemPrompt;
+   const promptTokens = promptBudget - remaining + PROMPT_OVERHEAD_TOKENS;
+   chatOptions.maxTokens = Math.max(MIN_OUTPUT_TOKENS, Math.min(requestedOut, CONTEXT_TOKENS - promptTokens));
+   return { ...request, messages: kept, chatOptions };
+}
+
+// ---- Tool argument repair --------------------------------------------------
+// The 8B model often sends numbers for string fields, invents extra fields and
+// fills optional fields with "". Strict clients (Claude Code, Codex) reject
+// those calls, so arguments are coerced to the tool's schema.
+
+function coerceToolArgs(args, schema) {
+   if (!args || typeof args !== 'object' || Array.isArray(args)) return args;
+   const props = schema && typeof schema === 'object' && schema.properties && typeof schema.properties === 'object'
+      ? schema.properties
+      : null;
+   if (!props) return args;
+   const required = new Set(Array.isArray(schema.required) ? schema.required : []);
+   const out = {};
+   for (const [key, value] of Object.entries(args)) {
+      const prop = props[key];
+      if (!prop) continue;
+      if (!required.has(key) && (value === '' || value === null || value === undefined)) continue;
+      if (!required.has(key) && /^dangerously/i.test(key)) continue;
+      const type = String(prop.type || '');
+      let v = value;
+      if (type === 'string' && (typeof v === 'number' || typeof v === 'boolean')) v = String(v);
+      else if (type === 'string' && v && typeof v === 'object') v = JSON.stringify(v);
+      else if ((type === 'number' || type === 'integer') && typeof v === 'string' && v.trim() !== '' && !Number.isNaN(Number(v))) v = Number(v);
+      else if (type === 'boolean' && (v === 'true' || v === 'false')) v = v === 'true';
+      if (Array.isArray(prop.enum) && prop.enum.length && !prop.enum.includes(v) && !required.has(key)) continue;
+      out[key] = v;
+   }
+   return out;
+}
+
+// Keeps only the first tool call (the model guesses results when it batches
+// calls) and repairs its arguments.
+function finalizeToolCalls(result, toolContext) {
+   if (!result || !Array.isArray(result.toolCalls) || result.toolCalls.length === 0) return result;
+   const defs = toolContext && Array.isArray(toolContext.tools) ? toolContext.tools : [];
+   const calls = result.toolCalls.slice(0, 1).map(call => {
+      const def = defs.find(d => d.originalName === call?.name);
+      if (!def || !def.parameters || !('arguments' in call)) return call;
+      const isString = typeof call.arguments === 'string';
+      const parsed = isString ? normalizeToolArguments(call.arguments) : call.arguments;
+      const fixed = coerceToolArgs(parsed, def.parameters);
+      return { ...call, arguments: isString ? JSON.stringify(fixed) : fixed };
+   });
+   return { ...result, toolCalls: calls };
+}
+
+// Upstream rate limits (429) are passed through with Retry-After so clients
+// back off instead of retrying a 502 immediately.
+function upstreamErrorStatus(status) {
+   if (status === 408) return 504;
+   if (status === 429) return 429;
+   return 502;
+}
+
+const RATE_LIMIT_HEADERS = { 'Retry-After': '30' };
+
 function corsHeaders() {
    return {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta',
       'Access-Control-Max-Age': '86400'
    };
 }
@@ -903,10 +1082,14 @@ function json(status, data, extraHeaders) {
    });
 }
 
-function checkAuth(req) {
+// The API key lives in the API_KEY Worker secret (`wrangler secret put API_KEY`).
+// With no secret configured every request is rejected.
+function checkAuth(req, env) {
+   const expected = typeof env?.API_KEY === 'string' ? env.API_KEY.trim() : '';
    const auth = req.headers.get('authorization') || '';
-   const actual = auth.startsWith('Bearer ') ? auth.slice(7).trim() : auth.trim();
-   if (actual.startsWith('tarun-')) return null;
+   const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : auth.trim();
+   const xApiKey = (req.headers.get('x-api-key') || '').trim();
+   if (expected && (bearer === expected || xApiKey === expected)) return null;
 
    return json(401, {
       error: {
@@ -1071,7 +1254,7 @@ async function collectToolResultWithRetry(firstResponse, upstreamRequest, sendUp
       toolResult = buildToolResultFromJimmyRaw(raw, toolState.toolContext, toolState.recentToolHistory);
    }
 
-   return suppressRepeatedToolCallLoop(toolResult);
+   return finalizeToolCalls(suppressRepeatedToolCallLoop(toolResult), toolState.toolContext);
 }
 
 function formatOpenAIToolResponse(toolResult, requestModel) {
@@ -1591,8 +1774,8 @@ async function handleAnthropicNonStreamingResponse(upstreamResponse, requestMode
    });
 }
 
-async function handleOpenAIChatCompletions(req) {
-   const authError = checkAuth(req);
+async function handleOpenAIChatCompletions(req, env) {
+   const authError = checkAuth(req, env);
    if (authError) return authError;
 
    let rawBody = '';
@@ -1633,7 +1816,7 @@ async function handleOpenAIChatCompletions(req) {
       if (!body || typeof body !== 'object' || Array.isArray(body)) return fail(400, 'Request body must be a JSON object');
       if (!Array.isArray(body.messages) || body.messages.length === 0) return fail(400, 'messages array is required');
       if (body.stream !== undefined && typeof body.stream !== 'boolean') return fail(400, 'stream must be a boolean');
-      const toolContext = buildToolContext(body.tools);
+      const toolContext = buildToolContext(compactTools(body.tools));
       const toolsProvided = toolContext.hasTools;
       const rawToolMessages = JSON.parse(JSON.stringify(body.messages));
       const rawToolChoice = body.tool_choice;
@@ -1742,9 +1925,8 @@ async function handleOpenAIChatCompletions(req) {
       if (chatMessages.length === 0) return fail(400, 'no valid non-system messages found');
 
       const requestSystemPrompt = typeof chatOptions.systemPrompt === 'string' && chatOptions.systemPrompt.trim() ? chatOptions.systemPrompt.trim() : '';
-      const toolSystemPrompt = toolsProvided && rawToolChoice !== 'none'
-         ? (isFirstToolTurn ? buildToolSystemPrompt(toolContext) : buildToolReminderPrompt(toolContext))
-         : '';
+      // Upstream is stateless, so the full tool definitions go out on every turn.
+      const toolSystemPrompt = toolsProvided && rawToolChoice !== 'none' ? buildToolSystemPrompt(toolContext) : '';
 
       // Build tool_choice hint
       let toolChoiceHint = '';
@@ -1763,7 +1945,8 @@ async function handleOpenAIChatCompletions(req) {
          }
       }
 
-      const systemPrompt = [requestSystemPrompt, ...systemPrompts, toolSystemPrompt, toolChoiceHint].filter(Boolean).join('\n');
+      const clientSystemPrompt = clipMiddle([requestSystemPrompt, ...systemPrompts].filter(Boolean).join('\n'), CLIENT_SYSTEM_MAX_CHARS);
+      const systemPrompt = [clientSystemPrompt, toolSystemPrompt, toolChoiceHint].filter(Boolean).join('\n');
       const upstreamRequest = {
          messages: chatMessages,
          chatOptions: {
@@ -1798,7 +1981,7 @@ async function handleOpenAIChatCompletions(req) {
       const sendUpstream = (requestBody) => fetchUpstream(CHAT_URL, {
          method: 'POST',
          headers: upstreamHeaders,
-         body: JSON.stringify(requestBody)
+         body: JSON.stringify(fitJimmyRequest(requestBody))
       });
       const upstreamResponse = await sendUpstream(upstreamRequest);
 
@@ -1806,7 +1989,11 @@ async function handleOpenAIChatCompletions(req) {
          const isJson = upstreamResponse.headers.get('content-type')?.includes('json');
          const rawParsed = isJson ? await upstreamResponse.json().catch(() => null) : await upstreamResponse.text().catch(() => '');
          const message = rawParsed?.error?.message || rawParsed?.message || rawParsed?.error || rawParsed || `Upstream returned ${upstreamResponse.status}`;
-         return fail(upstreamResponse.status === 408 ? 504 : 502, String(message), 'upstream_status_error', 'api_error');
+         if (upstreamResponse.status === 429 && !stream) {
+            const e = openAIError(429, String(message), 'rate_limit_exceeded', 'rate_limit_error');
+            return json(e.status, e.body, RATE_LIMIT_HEADERS);
+         }
+         return fail(upstreamErrorStatus(upstreamResponse.status), String(message), 'upstream_status_error', 'api_error');
       }
 
       if (toolState.hasTools) {
@@ -1823,8 +2010,8 @@ async function handleOpenAIChatCompletions(req) {
    }
 }
 
-async function handleAnthropicMessages(req) {
-   const authError = checkAuth(req);
+async function handleAnthropicMessages(req, env) {
+   const authError = checkAuth(req, env);
    if (authError) return authError;
 
    let rawBody = '';
@@ -1879,7 +2066,7 @@ async function handleAnthropicMessages(req) {
          return json(invalid.status, invalid.body);
       }
 
-      const toolContext = buildToolContext(body.tools);
+      const toolContext = buildToolContext(compactTools(body.tools));
       const toolsProvided = toolContext.hasTools;
       const rawToolChoice = body.tool_choice;
       const toolChoiceNone = isAnthropicNoneToolChoice(rawToolChoice);
@@ -1901,12 +2088,18 @@ async function handleAnthropicMessages(req) {
             .join('\n');
       }
 
+      // Claude Code also sends environment context as role "system" messages.
+      const inlineSystem = body.messages
+         .filter(m => m && m.role === 'system')
+         .map(m => getMessageTextContent(m.content))
+         .filter(Boolean)
+         .join('\n');
+      if (inlineSystem) systemPrompt = [systemPrompt, inlineSystem].filter(Boolean).join('\n');
+      systemPrompt = clipMiddle(systemPrompt, CLIENT_SYSTEM_MAX_CHARS);
+
       if (toolsProvided) {
-         const toolPrompt = toolChoiceNone
-            ? ''
-            : isFirstToolTurn
-               ? buildToolSystemPrompt(toolContext)
-               : buildToolReminderPrompt(toolContext);
+         // Upstream is stateless, so the full tool definitions go out on every turn.
+         const toolPrompt = toolChoiceNone ? '' : buildToolSystemPrompt(toolContext);
 
          // Handle tool_choice
          let toolChoiceHint = '';
@@ -2023,15 +2216,16 @@ async function handleAnthropicMessages(req) {
       const sendUpstream = (requestBody) => fetchUpstream(CHAT_URL, {
          method: 'POST',
          headers: upstreamHeaders,
-         body: JSON.stringify(requestBody)
+         body: JSON.stringify(fitJimmyRequest(requestBody))
       });
       const upstreamResponse = await sendUpstream(jimmyRequest);
 
       if (!upstreamResponse.ok) {
          const rawParsed = await upstreamResponse.text().catch(() => '');
-         const error = anthropicError(upstreamResponse.status === 408 ? 504 : 502, rawParsed || `Upstream returned ${upstreamResponse.status}`);
-         error.body.error.type = 'api_error';
-         return json(error.status, error.body);
+         const status = upstreamErrorStatus(upstreamResponse.status);
+         const error = anthropicError(status, rawParsed || `Upstream returned ${upstreamResponse.status}`);
+         error.body.error.type = status === 429 ? 'rate_limit_error' : 'api_error';
+         return json(error.status, error.body, status === 429 ? RATE_LIMIT_HEADERS : undefined);
       }
 
       if (toolState.hasTools) {
@@ -2052,6 +2246,212 @@ async function handleAnthropicMessages(req) {
          }
       });
    }
+}
+
+// ---- OpenAI Responses API (used by Codex CLI) -------------------------------
+// Translates a Responses request into a Chat Completions request, runs it
+// through handleOpenAIChatCompletions (tools, context budget, repair), then
+// converts the result back into Responses output items / SSE events.
+
+function responsesContentText(content) {
+   if (typeof content === 'string') return content;
+   if (!Array.isArray(content)) return '';
+   return content
+      .map(part => {
+         if (typeof part === 'string') return part;
+         if (part && typeof part.text === 'string') return part.text;
+         return '';
+      })
+      .filter(Boolean)
+      .join('\n');
+}
+
+function responsesToChatBody(body) {
+   const messages = [];
+   if (typeof body.instructions === 'string' && body.instructions.trim()) {
+      messages.push({ role: 'system', content: body.instructions });
+   }
+
+   const input = typeof body.input === 'string'
+      ? [{ type: 'message', role: 'user', content: body.input }]
+      : Array.isArray(body.input) ? body.input : [];
+
+   for (const item of input) {
+      if (!item || typeof item !== 'object') continue;
+      const type = item.type || (item.role ? 'message' : '');
+      if (type === 'message') {
+         const text = responsesContentText(item.content);
+         if (!text) continue;
+         const role = item.role === 'developer' || item.role === 'system' ? 'system' : item.role === 'assistant' ? 'assistant' : 'user';
+         messages.push({ role, content: text });
+      } else if (type === 'function_call') {
+         const call = {
+            id: item.call_id || item.id,
+            type: 'function',
+            function: { name: item.name, arguments: typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments || {}) }
+         };
+         const last = messages[messages.length - 1];
+         if (last && last.role === 'assistant' && Array.isArray(last.tool_calls)) last.tool_calls.push(call);
+         else messages.push({ role: 'assistant', content: null, tool_calls: [call] });
+      } else if (type === 'function_call_output') {
+         const output = typeof item.output === 'string' ? item.output : responsesContentText(item.output) || JSON.stringify(item.output ?? '');
+         messages.push({ role: 'tool', tool_call_id: item.call_id, content: output });
+      }
+   }
+
+   // Only plain function tools can be expressed to the model; namespaces and
+   // built-ins (web_search, ...) are dropped.
+   const tools = Array.isArray(body.tools)
+      ? body.tools
+         .filter(t => t && t.type === 'function' && typeof t.name === 'string')
+         .map(t => ({ type: 'function', function: { name: t.name, description: t.description || '', parameters: t.parameters || { type: 'object', properties: {} } } }))
+      : [];
+
+   let toolChoice = body.tool_choice;
+   if (toolChoice && typeof toolChoice === 'object' && toolChoice.type === 'function' && toolChoice.name) {
+      toolChoice = { type: 'function', function: { name: toolChoice.name } };
+   } else if (toolChoice !== 'none' && toolChoice !== 'required') {
+      toolChoice = undefined;
+   }
+
+   const chatBody = { model: body.model, messages, stream: false };
+   if (tools.length) chatBody.tools = tools;
+   if (toolChoice !== undefined && tools.length) chatBody.tool_choice = toolChoice;
+   if (typeof body.max_output_tokens === 'number') chatBody.max_tokens = body.max_output_tokens;
+   if (typeof body.temperature === 'number') chatBody.temperature = body.temperature;
+   if (typeof body.top_p === 'number') chatBody.top_p = body.top_p;
+   return chatBody;
+}
+
+function chatResultToResponsesOutput(chat) {
+   const message = chat?.choices?.[0]?.message || {};
+   const output = [];
+   const text = typeof message.content === 'string' ? message.content.trim() : '';
+   if (text) {
+      output.push({
+         type: 'message',
+         id: `msg_${Math.random().toString(36).slice(2, 12)}`,
+         status: 'completed',
+         role: 'assistant',
+         content: [{ type: 'output_text', text, annotations: [] }]
+      });
+   }
+   for (const call of message.tool_calls || []) {
+      output.push({
+         type: 'function_call',
+         id: `fc_${Math.random().toString(36).slice(2, 12)}`,
+         call_id: call.id || `call_${Math.random().toString(36).slice(2, 12)}`,
+         name: call.function?.name,
+         arguments: typeof call.function?.arguments === 'string' ? call.function.arguments : JSON.stringify(call.function?.arguments || {}),
+         status: 'completed'
+      });
+   }
+   return output;
+}
+
+function responsesUsage(chat) {
+   const u = chat?.usage || {};
+   const input = u.prompt_tokens || 0;
+   const out = u.completion_tokens || 0;
+   return {
+      input_tokens: input,
+      input_tokens_details: { cached_tokens: 0 },
+      output_tokens: out,
+      output_tokens_details: { reasoning_tokens: 0 },
+      total_tokens: u.total_tokens || input + out
+   };
+}
+
+function responsesStream(responseObj) {
+   const encoder = new TextEncoder();
+   let seq = 0;
+   const events = [];
+   const emit = (type, data) => events.push(`event: ${type}\ndata: ${JSON.stringify({ type, sequence_number: seq++, ...data })}\n\n`);
+   const base = { ...responseObj, status: 'in_progress', output: [] };
+
+   emit('response.created', { response: base });
+   emit('response.in_progress', { response: base });
+   responseObj.output.forEach((item, index) => {
+      if (item.type === 'message') {
+         const text = item.content[0].text;
+         emit('response.output_item.added', { output_index: index, item: { ...item, status: 'in_progress', content: [] } });
+         emit('response.content_part.added', { item_id: item.id, output_index: index, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } });
+         emit('response.output_text.delta', { item_id: item.id, output_index: index, content_index: 0, delta: text });
+         emit('response.output_text.done', { item_id: item.id, output_index: index, content_index: 0, text });
+         emit('response.content_part.done', { item_id: item.id, output_index: index, content_index: 0, part: item.content[0] });
+      } else {
+         emit('response.output_item.added', { output_index: index, item: { ...item, status: 'in_progress', arguments: '' } });
+         emit('response.function_call_arguments.delta', { item_id: item.id, output_index: index, delta: item.arguments });
+         emit('response.function_call_arguments.done', { item_id: item.id, output_index: index, arguments: item.arguments });
+      }
+      emit('response.output_item.done', { output_index: index, item });
+   });
+   emit(responseObj.status === 'failed' ? 'response.failed' : 'response.completed', { response: responseObj });
+
+   return new Response(encoder.encode(events.join('')), {
+      status: 200,
+      headers: { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', ...corsHeaders() }
+   });
+}
+
+async function handleOpenAIResponses(req, env) {
+   const authError = checkAuth(req, env);
+   if (authError) return authError;
+
+   let body;
+   try {
+      const rawBody = await req.text();
+      if (new TextEncoder().encode(rawBody).length > DEFAULT_MAX_BODY_BYTES) {
+         return json(413, { error: { message: `Request body exceeds ${DEFAULT_MAX_BODY_BYTES} bytes`, type: 'invalid_request_error', code: 'body_too_large' } });
+      }
+      body = rawBody ? JSON.parse(rawBody) : {};
+   } catch (error) {
+      return json(400, { error: { message: 'Invalid JSON body', type: 'invalid_request_error' } });
+   }
+   if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return json(400, { error: { message: 'Request body must be a JSON object', type: 'invalid_request_error' } });
+   }
+
+   const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : DEFAULT_MODEL;
+   const chatBody = responsesToChatBody(body);
+   const headers = new Headers(req.headers);
+   headers.set('content-type', 'application/json');
+   const chatReq = new Request(new URL('/v1/chat/completions', req.url), { method: 'POST', headers, body: JSON.stringify(chatBody) });
+   const chatRes = await handleOpenAIChatCompletions(chatReq, env);
+   const chat = await chatRes.json().catch(() => null);
+
+   const responseObj = {
+      id: `resp_${Math.random().toString(36).slice(2, 14)}`,
+      object: 'response',
+      created_at: Math.floor(Date.now() / 1000),
+      model,
+      status: 'completed',
+      error: null,
+      incomplete_details: null,
+      parallel_tool_calls: false,
+      tool_choice: body.tool_choice ?? 'auto',
+      tools: [],
+      output: [],
+      usage: null
+   };
+
+   if (!chatRes.ok || !chat || chat.error) {
+      const message = chat?.error?.message || `Upstream request failed (${chatRes.status})`;
+      if (chatRes.status === 429) {
+         return json(429, { error: { message, type: 'rate_limit_error', code: 'rate_limit_exceeded' } }, RATE_LIMIT_HEADERS);
+      }
+      if (body.stream !== true) return json(chatRes.ok ? 502 : chatRes.status, { error: { message, type: 'api_error' } });
+      return responsesStream({ ...responseObj, status: 'failed', error: { code: 'server_error', message } });
+   }
+
+   responseObj.output = chatResultToResponsesOutput(chat);
+   responseObj.usage = responsesUsage(chat);
+   if (body.stream === true) return responsesStream(responseObj);
+   const outputText = responseObj.output
+      .filter(item => item.type === 'message')
+      .map(item => item.content[0].text)
+      .join('\n');
+   return json(200, { ...responseObj, output_text: outputText });
 }
 
 async function handleHealthRequest() {
@@ -2128,7 +2528,7 @@ async function handleModelsRequest() {
    }
 }
 
-async function handleChatJimmyRoute(req) {
+async function handleChatJimmyRoute(req, env) {
    let path = new URL(req.url).pathname.replace(/\/+$/, '');
    if (!path) path = '/';
 
@@ -2140,8 +2540,7 @@ async function handleChatJimmyRoute(req) {
       return json(200, {
          status: 'ok',
          provider: 'chatjimmy',
-         auth_prefix: 'tarun-',
-         endpoints: ['/health', '/v1/models', '/v1/chat/completions', '/v1/messages']
+         endpoints: ['/health', '/v1/models', '/v1/chat/completions', '/v1/messages', '/v1/responses']
       });
    }
 
@@ -2154,18 +2553,22 @@ async function handleChatJimmyRoute(req) {
    }
 
    if ((path === '/v1/chat/completions' || path === '/chat/completions' || path === '/api/chat/completions') && req.method === 'POST') {
-      return handleOpenAIChatCompletions(req);
+      return handleOpenAIChatCompletions(req, env);
    }
 
    if ((path === '/v1/messages' || path === '/messages' || path === '/api/messages') && req.method === 'POST') {
-      return handleAnthropicMessages(req);
+      return handleAnthropicMessages(req, env);
+   }
+
+   if ((path === '/v1/responses' || path === '/responses' || path === '/api/responses') && req.method === 'POST') {
+      return handleOpenAIResponses(req, env);
    }
 
    return new Response(null, { status: 302, headers: { Location: BASE_URL, ...corsHeaders() } });
 }
 
 export default {
-   async fetch(req) {
-      return handleChatJimmyRoute(req);
+   async fetch(req, env) {
+      return handleChatJimmyRoute(req, env);
    }
 }
