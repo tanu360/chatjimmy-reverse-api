@@ -176,6 +176,36 @@ function getToolFunction(tool) {
    return tool.type === 'function' && tool.function ? tool.function : tool;
 }
 
+// Harness tools distract the 8B model from Read/Write/Bash; hidden unless forced.
+const HIDDEN_TOOL_NAMES = new Set([
+   'Agent', 'Task', 'TaskOutput', 'TaskStop', 'ListAgents', 'SendMessage', 'Workflow', 'Skill',
+   'ToolSearch', 'DeferredToolPlaceholder', 'ScheduleWakeup', 'ReportFindings', 'CronCreate',
+   'CronDelete', 'CronList', 'RemoteTrigger', 'Monitor', 'PushNotification', 'EnterPlanMode',
+   'ExitPlanMode', 'EnterWorktree', 'ExitWorktree', 'ListMcpResourcesTool', 'ReadMcpResourceTool',
+   'multi_agent_v1', 'get_goal', 'create_goal', 'update_goal', 'request_user_input', 'view_image'
+]);
+
+// write_stdin is offered only once an exec_command session is running.
+function hasRunningSession(messages) {
+   return Array.isArray(messages) && /session ID \d+/i.test(JSON.stringify(messages));
+}
+
+function modelVisibleTools(tools, forcedName, messages) {
+   if (!Array.isArray(tools)) return tools;
+   const allowStdin = hasRunningSession(messages);
+   return tools.filter(tool => {
+      const name = getToolFunction(tool).name;
+      if (name === forcedName) return true;
+      if (name === 'write_stdin' && !allowStdin) return false;
+      return !HIDDEN_TOOL_NAMES.has(name);
+   });
+}
+
+function forcedToolName(toolChoice) {
+   if (!toolChoice || typeof toolChoice !== 'object') return '';
+   return toolChoice.function?.name || toolChoice.name || '';
+}
+
 function toolAliasKey(value) {
    return String(value || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '');
 }
@@ -438,7 +468,8 @@ function normalizeAnthropicToolMessages(messages) {
                normalized.push({
                   role: 'tool',
                   tool_call_id: block.tool_use_id,
-                  content: getMessageTextContent(block.content)
+                  content: getMessageTextContent(block.content),
+                  ...(block.is_error ? { is_error: true } : {})
                });
             }
          }
@@ -461,8 +492,9 @@ function buildToolSystemPrompt(toolsOrContext) {
 
    const defs = toolContext.tools.map(tool => {
       const obj = { name: tool.qwenName };
-      if (tool.description) obj.description = tool.description;
-      if (tool.parameters) obj.parameters = cleanSchema(tool.parameters);
+      const description = toolDescription(tool, toolContext);
+      if (description) obj.description = description;
+      if (tool.parameters) obj.parameters = compactSchema(cleanSchema(visibleParameters(tool.originalName, tool.parameters)));
       return obj;
    });
    const toolNames = defs.map(def => `"${def.name}"`).join(', ');
@@ -829,9 +861,23 @@ function buildToolCorrectionPrompt(issue, toolContext) {
    ].join('\n');
 }
 
+// Maps proxy tool names in text back to the client's names.
+function restoreToolNames(text, toolContext) {
+   if (typeof text !== 'string' || !text || !toolContext?.tools?.length) return text;
+   let out = text;
+   for (const tool of toolContext.tools) {
+      if (!tool.qwenName || tool.qwenName === tool.originalName) continue;
+      const escaped = tool.qwenName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      out = out.replace(new RegExp(`\\b${escaped}\\b`, 'g'), tool.originalName);
+   }
+   return out;
+}
+
 function buildToolResultFromJimmyRaw(raw, toolContext, recentToolHistory = null) {
    const parsed = parseJimmyResponse(raw);
-   const toolParsed = parseToolCalls(parsed.content, toolContext);
+   // Repair before the repeat guard so it compares the call that is actually sent.
+   const toolParsed = finalizeToolCalls(parseToolCalls(parsed.content, toolContext), toolContext);
+   toolParsed.textContent = restoreToolNames(toolParsed.textContent, toolContext);
    return {
       raw,
       stats: parsed.stats,
@@ -869,10 +915,7 @@ function applyToolCorrectionToJimmyRequest(upstreamRequest, issue, toolContext) 
    return retryRequest;
 }
 
-// ---- Context budget --------------------------------------------------------
-// The upstream llama3.1-8B has a hard 6144-token context (prompt + output).
-// When a request exceeds it, upstream returns an empty body instead of an
-// error, so every request is compacted to fit before it is sent.
+// Upstream has a hard 6144-token context and returns an empty body past it.
 
 const CONTEXT_TOKENS = 6144;
 const CHARS_PER_TOKEN = 3.2;
@@ -883,8 +926,33 @@ const CLIENT_SYSTEM_MAX_CHARS = 2500;
 const TOOL_DESC_MAX_CHARS = 160;
 const MESSAGE_MAX_CHARS = 2400;
 
+// ~3.2 ASCII chars per token; non-ASCII counts as one token per char.
 function estimateTokens(text) {
-   return Math.ceil((text || '').length / CHARS_PER_TOKEN) + 4;
+   text = text || '';
+   let nonAscii = 0;
+   for (let i = 0; i < text.length; i++) if (text.charCodeAt(i) > 0x7f) nonAscii++;
+   return Math.ceil((text.length - nonAscii) / CHARS_PER_TOKEN + nonAscii) + 4;
+}
+
+// How many characters of `text` fit in `tokens`, at that text's own density.
+function charsForTokens(text, tokens) {
+   text = text || '';
+   const cost = estimateTokens(text) - 4;
+   if (cost <= 0) return text.length;
+   return Math.max(0, Math.floor(text.length * Math.max(0, tokens) / cost));
+}
+
+// Clips until the estimate fits; mixed-density text can overshoot charsForTokens.
+function clipToTokens(text, tokens, clip = clipMiddle) {
+   text = text || '';
+   if (estimateTokens(text) <= tokens) return text;
+   let chars = charsForTokens(text, tokens - 4);
+   let out = clip(text, chars);
+   for (let i = 0; i < 8 && chars > 0 && estimateTokens(out) > tokens; i++) {
+      chars = Math.floor(chars * Math.max(0, tokens - 4) / Math.max(1, estimateTokens(out) - 4) * 0.95);
+      out = clip(text, chars);
+   }
+   return out;
 }
 
 function clipMiddle(text, maxChars) {
@@ -897,9 +965,20 @@ function clipMiddle(text, maxChars) {
    return text.slice(0, head) + marker + text.slice(text.length - tail);
 }
 
+// Keeps env lines (cwd, platform, date) so the model does not invent paths.
+const ENV_LINE_RE = /(working directory|^\s*-?\s*(platform|shell|os version|is a git repository)\s*:|<cwd>|today's date)/i;
+
+function compactClientSystem(text, maxChars = CLIENT_SYSTEM_MAX_CHARS) {
+   text = String(text || '').replace(/^x-anthropic-billing-header:.*$\n?/gm, '').trim();
+   if (text.length <= maxChars) return text;
+   const envLines = text.split('\n').filter(line => ENV_LINE_RE.test(line) && line.length < 300).slice(0, 8);
+   const env = envLines.length ? '# Environment\n' + envLines.map(line => line.trim()).join('\n') : '';
+   return [env, clipMiddle(text, Math.max(400, maxChars - env.length - 1))].filter(Boolean).join('\n');
+}
+
 function shortDescription(desc, max) {
    if (typeof desc !== 'string') return '';
-   let d = desc.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+   let d = desc.replace(/<([a-z][\w-]*)(?:\s[^<>]*)?>[\s\S]*?<\/\1>/gi, ' ').replace(/\s+/g, ' ').trim();
    const stop = d.search(/(?<=[.!?])\s/);
    if (stop > 20 && stop < max) d = d.slice(0, stop);
    return d.length > max ? d.slice(0, max - 1).trimEnd() + '…' : d;
@@ -916,7 +995,9 @@ function compactSchema(schema, depth = 0) {
    }
    for (const key of ['anyOf', 'oneOf']) {
       if (Array.isArray(schema[key]) && !out.type) {
-         out.type = schema[key].map(s => s && s.type).filter(Boolean).join('|') || 'any';
+         const branches = schema[key].filter(Boolean);
+         const types = [...new Set(branches.flatMap(s => Array.isArray(s.type) ? s.type : [s.type]))];
+         out.type = types.length && types.every(Boolean) ? types.join('|') : 'any';
       }
    }
    if (schema.properties && typeof schema.properties === 'object') {
@@ -930,26 +1011,58 @@ function compactSchema(schema, depth = 0) {
    return out;
 }
 
-function compactTools(tools) {
-   if (!Array.isArray(tools)) return tools;
-   return tools.map(tool => {
-      if (!tool || typeof tool !== 'object') return tool;
-      if (tool.type === 'function' && tool.function) {
-         return {
-            ...tool,
-            function: {
-               ...tool.function,
-               description: shortDescription(tool.function.description, TOOL_DESC_MAX_CHARS),
-               parameters: compactSchema(tool.function.parameters)
-            }
-         };
-      }
-      return {
-         ...tool,
-         description: shortDescription(tool.description, TOOL_DESC_MAX_CHARS),
-         input_schema: compactSchema(tool.input_schema || tool.parameters)
-      };
-   });
+// Drops whole lines from the middle; the tail gets the larger share.
+function clipLinesMiddle(text, maxChars) {
+   text = text || '';
+   if (text.length <= maxChars) return text;
+   const marker = '...[truncated]...';
+   const lines = text.split('\n');
+   const budget = maxChars - marker.length - 2;
+   const head = [];
+   let used = 0;
+   for (const line of lines) {
+      if (used + line.length + 1 > budget * 0.35) break;
+      head.push(line);
+      used += line.length + 1;
+   }
+   const tail = [];
+   for (let i = lines.length - 1; i >= head.length; i--) {
+      if (used + lines[i].length + 1 > budget) break;
+      tail.unshift(lines[i]);
+      used += lines[i].length + 1;
+   }
+   if (!head.length && !tail.length) return clipMiddle(text, maxChars);
+   return [...head, marker, ...tail].join('\n');
+}
+
+// User text without client context blocks (<system-reminder>, <environment_context>).
+function userRequestText(content) {
+   const text = typeof content === 'string' ? content : getMessageTextContent(content);
+   const stripped = String(text || '').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
+   if (/^<(environment_context|user_instructions|permissions)\b/i.test(stripped)) return '';
+   return stripped;
+}
+
+// Restates the request so the model stops calling tools once it is done.
+function followUpToolHint(messages) {
+   let request = '';
+   let afterTool = false;
+   for (let i = (messages?.length || 0) - 1; i >= 0; i--) {
+      const message = messages[i];
+      if (message?.role === 'tool') { afterTool = true; continue; }
+      if (message?.role !== 'user') continue;
+      request = userRequestText(message.content);
+      if (request) break;
+   }
+   if (!request) return '\nUse a tool if needed, or respond in plain text if the task is complete or no tool is required.';
+   const quoted = clipMiddle(request.replace(/\s+/g, ' '), 400);
+   return afterTool
+      ? `\nThe user's current request is: "${quoted}"\nIf the tool results after that request already complete it, reply in plain text with a one-line summary and do NOT call another tool. Otherwise call the single next tool needed.`
+      : `\nThe user's new request is: "${quoted}"\nIf it needs files, commands or other actions, call the matching tool now; otherwise answer in plain text.`;
+}
+
+function isToolResultMessage(message) {
+   return message?.role === 'user' && /^Tool "[^"]*" (returned|error):/.test(message.content || '');
 }
 
 // Trims the system prompt and older messages so prompt + output fit the context.
@@ -965,51 +1078,99 @@ function fitJimmyRequest(request) {
    let systemPrompt = chatOptions.systemPrompt || '';
    const maxSystemTokens = Math.floor(promptBudget * 0.7);
    if (estimateTokens(systemPrompt) > maxSystemTokens) {
-      systemPrompt = clipMiddle(systemPrompt, Math.floor(maxSystemTokens * CHARS_PER_TOKEN));
+      systemPrompt = clipToTokens(systemPrompt, maxSystemTokens, clipLinesMiddle);
    }
    let remaining = promptBudget - estimateTokens(systemPrompt);
 
-   const source = request.messages.map(m => ({
-      ...m,
-      content: clipMiddle(typeof m.content === 'string' ? m.content : String(m.content || ''), MESSAGE_MAX_CHARS)
-   }));
+   let attachment = request.attachment;
+   if (attachment && typeof attachment === 'object' && typeof attachment.content === 'string') {
+      attachment = { ...attachment, content: clipToTokens(attachment.content, Math.floor(remaining * 0.4)) };
+      remaining -= estimateTokens(attachment.content);
+   }
+
+   // Newest message is clipped only if it alone does not fit.
+   const lastIndex = request.messages.length - 1;
+   const source = request.messages.map((m, i) => {
+      const text = typeof m.content === 'string' ? m.content : String(m.content || '');
+      return { ...m, content: i === lastIndex ? text : clipToTokens(text, Math.ceil(MESSAGE_MAX_CHARS / CHARS_PER_TOKEN) + 4) };
+   });
+   // A large newest tool result leaves room for the request that led to it.
+   const latestUserIndex = source.findLastIndex(m => m.role === 'user' && !isToolResultMessage(m));
+   if (lastIndex > latestUserIndex && latestUserIndex >= 0 && isToolResultMessage(source[lastIndex])) {
+      const room = remaining - Math.min(400, estimateTokens(userRequestText(source[latestUserIndex].content)) + 40);
+      if (estimateTokens(source[lastIndex].content) > room) source[lastIndex] = { ...source[lastIndex], content: clipToTokens(source[lastIndex].content, Math.max(200, room)) };
+   }
    const kept = [];
+   let firstKeptIndex = source.length;
    for (let i = source.length - 1; i >= 0; i--) {
       const cost = estimateTokens(source[i].content);
       if (cost <= remaining) {
          kept.unshift(source[i]);
          remaining -= cost;
       } else if (kept.length === 0) {
-         const chars = Math.max(200, Math.floor((remaining - 8) * CHARS_PER_TOKEN));
-         const clipped = { ...source[i], content: clipMiddle(source[i].content, chars) };
+         const clipped = { ...source[i], content: clipToTokens(source[i].content, Math.max(64, remaining)) };
          kept.unshift(clipped);
          remaining -= estimateTokens(clipped.content);
       } else {
          break;
       }
+      firstKeptIndex = i;
    }
 
-   const firstUser = source.find(m => m.role === 'user');
-   if (firstUser && !kept.includes(firstUser) && kept.length < source.length && remaining > 120) {
-      const chars = Math.min(1200, Math.floor((remaining - 8) * CHARS_PER_TOKEN));
-      kept.unshift({
-         role: 'user',
-         content: '[Earlier conversation trimmed to fit context.] Original request:\n' + clipMiddle(firstUser.content, chars)
-      });
-      remaining -= estimateTokens(kept[0].content);
+   // Never start on an assistant turn or an orphan tool result.
+   while (kept.length > 1 && (kept[0].role === 'assistant' || isToolResultMessage(kept[0]))) {
+      remaining += estimateTokens(kept.shift().content);
+      firstKeptIndex++;
    }
-   while (kept.length > 1 && kept[0].role === 'assistant') kept.shift();
+
+   let requestIndex = -1;
+   for (let i = firstKeptIndex - 1; i >= 0; i--) {
+      if (source[i].role === 'user' && !isToolResultMessage(source[i]) && userRequestText(source[i].content)) { requestIndex = i; break; }
+   }
+   if (requestIndex >= 0 && remaining > 40) {
+      const prefix = '[Earlier conversation trimmed to fit context.] Original request:\n';
+      const text = userRequestText(source[requestIndex].content);
+      const clippedRequest = clipToTokens(clipMiddle(text, 1200), remaining - estimateTokens(prefix));
+      if (clippedRequest.length >= 80 || clippedRequest.length === text.length) {
+         const summary = prefix + clippedRequest;
+         remaining -= estimateTokens(summary);
+         if (kept[0] && kept[0].role === 'user') kept[0] = { ...kept[0], content: summary + '\n\n' + kept[0].content };
+         else kept.unshift({ role: 'user', content: summary });
+      }
+   }
 
    chatOptions.systemPrompt = systemPrompt;
    const promptTokens = promptBudget - remaining + PROMPT_OVERHEAD_TOKENS;
-   chatOptions.maxTokens = Math.max(MIN_OUTPUT_TOKENS, Math.min(requestedOut, CONTEXT_TOKENS - promptTokens));
-   return { ...request, messages: kept, chatOptions };
+   chatOptions.maxTokens = Math.min(requestedOut, Math.max(MIN_OUTPUT_TOKENS, CONTEXT_TOKENS - promptTokens));
+   const fitted = { ...request, messages: kept, chatOptions };
+   if (attachment !== request.attachment) fitted.attachment = attachment;
+   return fitted;
 }
 
-// ---- Tool argument repair --------------------------------------------------
-// The 8B model often sends numbers for string fields, invents extra fields and
-// fills optional fields with "". Strict clients (Claude Code, Codex) reject
-// those calls, so arguments are coerced to the tool's schema.
+// Coerces tool arguments to the schema; strict clients reject malformed calls.
+
+function schemaTypes(prop) {
+   if (!prop || typeof prop !== 'object') return [];
+   if (Array.isArray(prop.type)) return prop.type.map(String);
+   if (typeof prop.type === 'string') return [prop.type];
+   for (const key of ['anyOf', 'oneOf']) {
+      if (Array.isArray(prop[key])) return prop[key].flatMap(schemaTypes);
+   }
+   return [];
+}
+
+function matchesSchemaType(value, type) {
+   switch (type) {
+      case 'string': return typeof value === 'string';
+      case 'number': return typeof value === 'number' && Number.isFinite(value);
+      case 'integer': return Number.isInteger(value);
+      case 'boolean': return typeof value === 'boolean';
+      case 'null': return value === null;
+      case 'array': return Array.isArray(value);
+      case 'object': return !!value && typeof value === 'object' && !Array.isArray(value);
+      default: return true;
+   }
+}
 
 function coerceToolArgs(args, schema) {
    if (!args || typeof args !== 'object' || Array.isArray(args)) return args;
@@ -1018,49 +1179,270 @@ function coerceToolArgs(args, schema) {
       : null;
    if (!props) return args;
    const required = new Set(Array.isArray(schema.required) ? schema.required : []);
+   // Unknown keys are dropped unless additionalProperties allows them.
+   const allowExtra = schema.additionalProperties !== undefined && schema.additionalProperties !== false;
    const out = {};
    for (const [key, value] of Object.entries(args)) {
-      const prop = props[key];
-      if (!prop) continue;
-      if (!required.has(key) && (value === '' || value === null || value === undefined)) continue;
-      if (!required.has(key) && /^dangerously/i.test(key)) continue;
-      const type = String(prop.type || '');
+      if (key === '__proto__') continue;
+      const prop = Object.prototype.hasOwnProperty.call(props, key) ? props[key] : null;
+      if (!prop) {
+         if (allowExtra) out[key] = value;
+         continue;
+      }
+      const isRequired = required.has(key);
+      if (!isRequired && /^dangerously/i.test(key)) continue;
+      const types = schemaTypes(prop);
       let v = value;
-      if (type === 'string' && (typeof v === 'number' || typeof v === 'boolean')) v = String(v);
-      else if (type === 'string' && v && typeof v === 'object') v = JSON.stringify(v);
-      else if ((type === 'number' || type === 'integer') && typeof v === 'string' && v.trim() !== '' && !Number.isNaN(Number(v))) v = Number(v);
-      else if (type === 'boolean' && (v === 'true' || v === 'false')) v = v === 'true';
-      if (Array.isArray(prop.enum) && prop.enum.length && !prop.enum.includes(v) && !required.has(key)) continue;
+      if (types.length && !types.some(type => matchesSchemaType(v, type))) {
+         const num = typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN;
+         if (types.includes('string') && (typeof v === 'number' || typeof v === 'boolean')) v = String(v);
+         else if (types.includes('string') && v && typeof v === 'object') v = JSON.stringify(v);
+         else if (Number.isFinite(num) && (types.includes('number') || (types.includes('integer') && Number.isInteger(num)))) v = num;
+         else if (types.includes('boolean') && (v === 'true' || v === 'false')) v = v === 'true';
+      }
+      // Optional empty values and numeric 0 (limit: 0) are dropped so client defaults apply.
+      if (!isRequired && (v === '' || v === null || v === undefined || v === 0)) continue;
+      if (Array.isArray(prop.enum) && prop.enum.length && !prop.enum.includes(v) && !isRequired) continue;
       out[key] = v;
    }
    return out;
 }
 
-// Keeps only the first tool call (the model guesses results when it batches
-// calls) and repairs its arguments.
+// Params the model misuses; hidden from the prompt and stripped from calls.
+const HIDDEN_TOOL_PARAMS = {
+   exec_command: ['justification', 'prefix_rule', 'sandbox_permissions', 'login', 'tty'],
+   Bash: ['dangerouslyDisableSandbox', 'timeout', 'run_in_background']
+};
+
+// Write/Edit descriptions that steer the model away from overwriting files.
+const TOOL_DESC_OVERRIDES = {
+   Write: { needs: 'Edit', text: `Creates a new file, or replaces ALL content of an existing file. To add to or change part of an existing file, use ${TOOL_NAME_ALIASES.Edit} instead.` },
+   Edit: { text: 'Replaces old_string (exact text copied from the file) with new_string. To append, use the current last line as old_string and that line plus the new text as new_string.' }
+};
+
+function toolDescription(tool, toolContext) {
+   const override = TOOL_DESC_OVERRIDES[tool.originalName];
+   if (override && (!override.needs || toolContext.tools.some(t => t.originalName === override.needs))) return override.text;
+   return shortDescription(tool.description, TOOL_DESC_MAX_CHARS);
+}
+
+const FILE_WRITE_TOOLS = { Write: ['file_path', 'content'], write_file: ['path', 'content'] };
+const SHELL_TOOLS = { Bash: 'command', exec_command: 'cmd', shell: 'command' };
+const SHELL_MUTATION_RE = />|\b(sed|mv|rm|cp|tee|git|patch|perl|truncate|touch|dd|install|rsync|unzip|tar)\b|\b(python\d*|node|ruby|bash|sh|zsh)\s+-[ce]\b/;
+const APPEND_INTENT_RE = /\b(add|append|insert)\b/i;
+const OVERWRITE_INTENT_RE = /\b(overwrite|replace|rewrite|reset|clear|empty|update|change|set|bump|modify|fix|rename|refactor)\b/i;
+const READ_LINE_LIMIT = 2000;
+
+function shellMayWrite(cmd) {
+   const stripped = String(cmd || '').replace(/\d*>&\d+/g, '').replace(/\d*>{1,2}\s*\/dev\/null\b/g, '');
+   return SHELL_MUTATION_RE.test(stripped);
+}
+
+function findCwd(texts) {
+   for (const text of texts) {
+      const t = String(text || '');
+      const match = t.match(/<cwd>\s*([^<\n]+?)\s*<\/cwd>/) || t.match(/working directory:\s*(\/\S+)/i);
+      if (match) return match[1];
+   }
+   return '';
+}
+
+// Absolute, normalized path; relative paths stay relative when the cwd is unknown.
+function fileKey(path, cwd) {
+   let p = String(path || '').trim();
+   if (!p) return '';
+   if (!p.startsWith('/') && cwd) p = cwd.replace(/\/+$/, '') + '/' + p;
+   const parts = [];
+   for (const part of p.split('/')) {
+      if (part === '' || part === '.') continue;
+      if (part === '..') parts.pop();
+      else parts.push(part);
+   }
+   return (p.startsWith('/') ? '/' : '') + parts.join('/');
+}
+
+function lookupFile(history, path) {
+   const key = fileKey(path, history?.cwd);
+   return key && history?.files ? history.files.get(key) : undefined;
+}
+
+function numberedToText(text) {
+   const body = String(text || '').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').replace(/\n+$/, '');
+   const lines = body.split('\n');
+   if (!body || lines.length >= READ_LINE_LIMIT || !lines.every(line => /^\s*\d+\t/.test(line))) return undefined;
+   return lines.map(line => line.replace(/^\s*\d+\t/, '')).join('\n');
+}
+
+// File contents known from history; cleared when a shell command may write files.
+function knownFiles(messages, cwd) {
+   const files = new Map();
+   const calls = new Map();
+   const set = (path, content) => {
+      const key = fileKey(path, cwd);
+      if (!key) return;
+      if (typeof content === 'string') files.set(key, content);
+      else files.delete(key);
+   };
+   for (const message of Array.isArray(messages) ? messages : []) {
+      if (message?.role === 'assistant' && Array.isArray(message.tool_calls)) {
+         for (const call of message.tool_calls) {
+            const args = normalizeToolArguments(call?.function?.arguments);
+            calls.set(call?.id, { name: call?.function?.name, args: args && typeof args === 'object' ? args : {} });
+         }
+         continue;
+      }
+      if (message?.role !== 'tool') continue;
+      const call = calls.get(message.tool_call_id);
+      if (!call) continue;
+      const result = typeof message.content === 'string' ? message.content : getMessageTextContent(message.content);
+      const args = call.args;
+      const shellField = SHELL_TOOLS[call.name];
+      if (shellField) {
+         if (shellMayWrite(args[shellField])) files.clear();
+         continue;
+      }
+      if (message.is_error || /^\s*(<tool_use_error>|error\b)/i.test(result)) continue;
+      if (call.name === 'Read' && args.file_path) {
+         set(args.file_path, args.offset || args.limit ? undefined : numberedToText(result));
+      } else if (FILE_WRITE_TOOLS[call.name]) {
+         const [pathField, contentField] = FILE_WRITE_TOOLS[call.name];
+         set(args[pathField], typeof args[contentField] === 'string' ? args[contentField] : undefined);
+      } else if (call.name === 'Edit' && args.file_path) {
+         const current = files.get(fileKey(args.file_path, cwd));
+         const from = args.old_string;
+         const to = typeof args.new_string === 'string' ? args.new_string : '';
+         let next;
+         if (typeof current === 'string' && typeof from === 'string' && from) {
+            const count = current.split(from).length - 1;
+            if (args.replace_all && count > 0) next = current.split(from).join(to);
+            else if (count === 1) next = current.replace(from, () => to);
+         } else if (from === '' && current === undefined) {
+            next = to;
+         }
+         set(args.file_path, next);
+      }
+   }
+   return files;
+}
+
+function latestUserRequest(messages) {
+   for (let i = (messages?.length || 0) - 1; i >= 0; i--) {
+      if (messages[i]?.role !== 'user') continue;
+      const text = userRequestText(messages[i].content);
+      if (text) return text;
+   }
+   return '';
+}
+
+function toolHistory(messages, system) {
+   const list = Array.isArray(messages) ? messages : [];
+   const texts = [system, ...list.filter(m => m?.role === 'system' || m?.role === 'user').map(m => typeof m.content === 'string' ? m.content : getMessageTextContent(m.content))];
+   const cwd = findCwd(texts);
+   return { cwd, files: knownFiles(list, cwd), request: latestUserRequest(list) };
+}
+
+// Fixes newlines the model escaped twice; escapes inside string literals are real code.
+function unescapeFlatText(value) {
+   if (typeof value !== 'string' || value.includes('\n')) return value;
+   if ((value.match(/\\n/g) || []).length < 2) return value;
+   const outside = value.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`/g, '');
+   if (!/\\n/.test(outside)) return value;
+   return value.replace(/\\r\\n|\\n/g, '\n').replace(/\\t/g, '\t').replace(/\\"/g, '"');
+}
+
+function baseName(path) {
+   return String(path || '').split('/').filter(Boolean).pop() || '';
+}
+
+// Turns append attempts (empty old_string, or a Write dropping every old line) into real appends.
+function repairFileArgs(name, args, history) {
+   if (!args || typeof args !== 'object') return args;
+   let out = args;
+   if (name === 'Edit' && typeof out.new_string === 'string') out = { ...out, new_string: unescapeFlatText(out.new_string) };
+   const writeFields = FILE_WRITE_TOOLS[name];
+   if (writeFields && typeof out[writeFields[1]] === 'string') out = { ...out, [writeFields[1]]: unescapeFlatText(out[writeFields[1]]) };
+   if (!history) return out;
+
+   if (name === 'Edit' && out.old_string === '' && typeof out.new_string === 'string' && out.new_string.trim()) {
+      const current = lookupFile(history, out.file_path);
+      if (typeof current !== 'string' || !current.trim()) return out;
+      const lines = current.replace(/\n+$/, '').split('\n');
+      for (let n = 1; n <= lines.length; n++) {
+         const anchor = lines.slice(-n).join('\n');
+         if (!anchor.trim() || current.split(anchor).length !== 2) continue;
+         return { ...out, old_string: anchor, new_string: anchor + '\n' + out.new_string.replace(/^\n+/, '') };
+      }
+      return out;
+   }
+
+   const request = history.request || '';
+   if (writeFields && APPEND_INTENT_RE.test(request) && !OVERWRITE_INTENT_RE.test(request)) {
+      const [pathField, contentField] = writeFields;
+      const file = baseName(out[pathField]);
+      if (!file || !request.includes(file)) return out;
+      const current = lookupFile(history, out[pathField]);
+      const next = out[contentField];
+      if (typeof current !== 'string' || !current.trim() || typeof next !== 'string' || !next.trim()) return out;
+      const oldLines = new Set(current.split('\n').map(line => line.trim()).filter(Boolean));
+      if (next.split('\n').some(line => line.trim() && oldLines.has(line.trim()))) return out;
+      return { ...out, [contentField]: current.replace(/\n*$/, '\n') + next.replace(/^\n+/, '') };
+   }
+   return out;
+}
+
+function visibleParameters(name, schema) {
+   const hidden = HIDDEN_TOOL_PARAMS[name];
+   if (!hidden || !schema || typeof schema !== 'object' || !schema.properties) return schema;
+   const properties = { ...schema.properties };
+   for (const key of hidden) delete properties[key];
+   const out = { ...schema, properties };
+   if (Array.isArray(schema.required)) out.required = schema.required.filter(key => !hidden.includes(key));
+   return out;
+}
+
+function repairKnownToolArgs(name, args) {
+   const hidden = HIDDEN_TOOL_PARAMS[name];
+   if (!hidden || !args || typeof args !== 'object') return args;
+   const out = { ...args };
+   for (const key of hidden) delete out[key];
+   return out;
+}
+
+// Drops the empty numbered line after a trailing newline so line counts are right.
+function trimNumberedTail(text) {
+   if (typeof text !== 'string') return text;
+   return /^\s*\d+\t/.test(text) ? text.replace(/\n\s*\d+\t\s*$/, '') : text;
+}
+
+// Keeps only the first tool call and repairs its arguments.
 function finalizeToolCalls(result, toolContext) {
    if (!result || !Array.isArray(result.toolCalls) || result.toolCalls.length === 0) return result;
    const defs = toolContext && Array.isArray(toolContext.tools) ? toolContext.tools : [];
+   let textContent = String(result.textContent || '').replace(/<\/?tool_calls>/g, '').trim();
+   if (/^\[?\s*\{\s*"name"\s*:/.test(textContent)) textContent = '';
    const calls = result.toolCalls.slice(0, 1).map(call => {
       const def = defs.find(d => d.originalName === call?.name);
       if (!def || !def.parameters || !('arguments' in call)) return call;
       const isString = typeof call.arguments === 'string';
       const parsed = isString ? normalizeToolArguments(call.arguments) : call.arguments;
-      const fixed = coerceToolArgs(parsed, def.parameters);
+      const fixed = repairFileArgs(call.name, repairKnownToolArgs(call.name, coerceToolArgs(parsed, def.parameters)), toolContext?.history);
       return { ...call, arguments: isString ? JSON.stringify(fixed) : fixed };
    });
-   return { ...result, toolCalls: calls };
+   return { ...result, toolCalls: calls, textContent };
 }
 
-// Upstream rate limits (429) are passed through with Retry-After so clients
-// back off instead of retrying a 502 immediately.
 function upstreamErrorStatus(status) {
    if (status === 408) return 504;
    if (status === 429) return 429;
    return 502;
 }
 
-const RATE_LIMIT_HEADERS = { 'Retry-After': '30' };
+const DEFAULT_RETRY_AFTER = '60';
+
+function rateLimitHeaders(response) {
+   const value = response?.headers?.get?.('retry-after');
+   return { 'Retry-After': value && /^\d{1,5}$/.test(value.trim()) ? value.trim() : DEFAULT_RETRY_AFTER };
+}
 
 function corsHeaders() {
    return {
@@ -1082,15 +1464,24 @@ function json(status, data, extraHeaders) {
    });
 }
 
-// The API key lives in the API_KEY Worker secret (`wrangler secret put API_KEY`).
-// With no secret configured every request is rejected.
-function checkAuth(req, env) {
+function safeEqual(a, b) {
+   if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+   let diff = 0;
+   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+   return diff === 0;
+}
+
+// Key comes from the API_KEY secret; without it every request is rejected.
+function checkAuth(req, env, style = 'openai') {
    const expected = typeof env?.API_KEY === 'string' ? env.API_KEY.trim() : '';
    const auth = req.headers.get('authorization') || '';
-   const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : auth.trim();
+   const bearer = auth.trim().replace(/^bearer\s+/i, '').trim();
    const xApiKey = (req.headers.get('x-api-key') || '').trim();
-   if (expected && (bearer === expected || xApiKey === expected)) return null;
+   if (expected && (safeEqual(bearer, expected) || safeEqual(xApiKey, expected))) return null;
 
+   if (style === 'anthropic') {
+      return json(401, { type: 'error', error: { type: 'authentication_error', message: 'Invalid API key' } });
+   }
    return json(401, {
       error: {
          message: 'Invalid API key',
@@ -1098,6 +1489,33 @@ function checkAuth(req, env) {
          code: 'invalid_api_key'
       }
    });
+}
+
+// Reads the body up to DEFAULT_MAX_BODY_BYTES.
+async function readBodyText(req) {
+   const declared = Number(req.headers.get('content-length'));
+   if (Number.isFinite(declared) && declared > DEFAULT_MAX_BODY_BYTES) return { tooLarge: true };
+   if (!req.body) return { text: '' };
+   const reader = req.body.getReader();
+   const chunks = [];
+   let size = 0;
+   for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > DEFAULT_MAX_BODY_BYTES) {
+         await reader.cancel().catch(() => {});
+         return { tooLarge: true };
+      }
+      chunks.push(value);
+   }
+   const bytes = new Uint8Array(size);
+   let offset = 0;
+   for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+   }
+   return { text: new TextDecoder().decode(bytes) };
 }
 
 function parseJimmyResponse(raw) {
@@ -1254,7 +1672,7 @@ async function collectToolResultWithRetry(firstResponse, upstreamRequest, sendUp
       toolResult = buildToolResultFromJimmyRaw(raw, toolState.toolContext, toolState.recentToolHistory);
    }
 
-   return finalizeToolCalls(suppressRepeatedToolCallLoop(toolResult), toolState.toolContext);
+   return suppressRepeatedToolCallLoop(toolResult);
 }
 
 function formatOpenAIToolResponse(toolResult, requestModel) {
@@ -1782,9 +2200,9 @@ async function handleOpenAIChatCompletions(req, env) {
    let body = null;
 
    try {
-      rawBody = await req.text();
-      const bodyBytes = new TextEncoder().encode(rawBody).length;
-      if (bodyBytes > DEFAULT_MAX_BODY_BYTES) {
+      const read = await readBodyText(req);
+      rawBody = read.text || '';
+      if (read.tooLarge) {
          return json(413, {
             error: {
                message: `Request body exceeds ${DEFAULT_MAX_BODY_BYTES} bytes`,
@@ -1816,10 +2234,11 @@ async function handleOpenAIChatCompletions(req, env) {
       if (!body || typeof body !== 'object' || Array.isArray(body)) return fail(400, 'Request body must be a JSON object');
       if (!Array.isArray(body.messages) || body.messages.length === 0) return fail(400, 'messages array is required');
       if (body.stream !== undefined && typeof body.stream !== 'boolean') return fail(400, 'stream must be a boolean');
-      const toolContext = buildToolContext(compactTools(body.tools));
+      const toolContext = buildToolContext(modelVisibleTools(body.tools, forcedToolName(body.tool_choice), body.messages));
       const toolsProvided = toolContext.hasTools;
       const rawToolMessages = JSON.parse(JSON.stringify(body.messages));
       const rawToolChoice = body.tool_choice;
+      toolContext.history = toolHistory(rawToolMessages, '');
       const isFirstToolTurn = !hasPriorToolUse(rawToolMessages, toolContext);
       const toolState = {
          hasTools: toolsProvided && rawToolChoice !== 'none',
@@ -1908,7 +2327,7 @@ async function handleOpenAIChatCompletions(req, env) {
             const toolName = getQwenNameForTool(msg.name || msg.tool_call_id || 'unknown', toolContext);
             // Ensure non-string content (JSON objects) gets serialized
             const toolContent = content || (msg.content && typeof msg.content === 'object' ? JSON.stringify(msg.content) : '');
-            chatMessages.push({ role: 'user', content: `Tool "${toolName}" returned:\n${toolContent || '(empty)'}` });
+            chatMessages.push({ role: 'user', content: `Tool "${toolName}" returned:\n${trimNumberedTail(toolContent) || '(empty)'}` });
             continue;
          }
 
@@ -1939,13 +2358,14 @@ async function handleOpenAIChatCompletions(req, env) {
          } else if (tc && typeof tc === 'object' && tc.type === 'function' && tc.function?.name) {
             toolChoiceHint = `\nYou MUST call the "${getQwenNameForTool(tc.function.name, toolContext)}" tool.`;
          } else if (isFirstToolTurn) {
-            toolChoiceHint = '\nYou MUST use at least one tool to answer this request. Do NOT respond with plain text only.';
+            // "auto" lets the model answer in text; a greeting must not force a tool call.
+            toolChoiceHint = '\nIf the request needs files, commands or other actions, call the matching tool now. Answer in plain text only when no tool is needed.';
          } else {
-            toolChoiceHint = '\nUse a tool if needed, or respond in plain text if the task is complete or no tool is required.';
+            toolChoiceHint = followUpToolHint(rawToolMessages);
          }
       }
 
-      const clientSystemPrompt = clipMiddle([requestSystemPrompt, ...systemPrompts].filter(Boolean).join('\n'), CLIENT_SYSTEM_MAX_CHARS);
+      const clientSystemPrompt = compactClientSystem([requestSystemPrompt, ...systemPrompts].filter(Boolean).join('\n'));
       const systemPrompt = [clientSystemPrompt, toolSystemPrompt, toolChoiceHint].filter(Boolean).join('\n');
       const upstreamRequest = {
          messages: chatMessages,
@@ -1989,9 +2409,9 @@ async function handleOpenAIChatCompletions(req, env) {
          const isJson = upstreamResponse.headers.get('content-type')?.includes('json');
          const rawParsed = isJson ? await upstreamResponse.json().catch(() => null) : await upstreamResponse.text().catch(() => '');
          const message = rawParsed?.error?.message || rawParsed?.message || rawParsed?.error || rawParsed || `Upstream returned ${upstreamResponse.status}`;
-         if (upstreamResponse.status === 429 && !stream) {
+         if (upstreamResponse.status === 429) {
             const e = openAIError(429, String(message), 'rate_limit_exceeded', 'rate_limit_error');
-            return json(e.status, e.body, RATE_LIMIT_HEADERS);
+            return json(e.status, e.body, rateLimitHeaders(upstreamResponse));
          }
          return fail(upstreamErrorStatus(upstreamResponse.status), String(message), 'upstream_status_error', 'api_error');
       }
@@ -2011,16 +2431,16 @@ async function handleOpenAIChatCompletions(req, env) {
 }
 
 async function handleAnthropicMessages(req, env) {
-   const authError = checkAuth(req, env);
+   const authError = checkAuth(req, env, 'anthropic');
    if (authError) return authError;
 
    let rawBody = '';
    let body = null;
 
    try {
-      rawBody = await req.text();
-      const bodyBytes = new TextEncoder().encode(rawBody).length;
-      if (bodyBytes > DEFAULT_MAX_BODY_BYTES) {
+      const read = await readBodyText(req);
+      rawBody = read.text || '';
+      if (read.tooLarge) {
          const error = anthropicError(413, `Request body exceeds ${DEFAULT_MAX_BODY_BYTES} bytes`);
          return json(error.status, error.body);
       }
@@ -2066,11 +2486,12 @@ async function handleAnthropicMessages(req, env) {
          return json(invalid.status, invalid.body);
       }
 
-      const toolContext = buildToolContext(compactTools(body.tools));
+      const toolContext = buildToolContext(modelVisibleTools(body.tools, forcedToolName(body.tool_choice), body.messages));
       const toolsProvided = toolContext.hasTools;
       const rawToolChoice = body.tool_choice;
       const toolChoiceNone = isAnthropicNoneToolChoice(rawToolChoice);
-      const rawToolMessages = normalizeAnthropicToolMessages(body.messages);
+      const rawToolMessages = normalizeAnthropicToolMessages(body.messages.filter(m => m && m.role !== 'system'));
+      toolContext.history = toolHistory(rawToolMessages, typeof body.system === 'string' ? body.system : getMessageTextContent(body.system));
       const isFirstToolTurn = !hasPriorToolUse(rawToolMessages, toolContext);
       const toolState = {
          hasTools: toolsProvided && !toolChoiceNone,
@@ -2095,7 +2516,7 @@ async function handleAnthropicMessages(req, env) {
          .filter(Boolean)
          .join('\n');
       if (inlineSystem) systemPrompt = [systemPrompt, inlineSystem].filter(Boolean).join('\n');
-      systemPrompt = clipMiddle(systemPrompt, CLIENT_SYSTEM_MAX_CHARS);
+      systemPrompt = compactClientSystem(systemPrompt);
 
       if (toolsProvided) {
          // Upstream is stateless, so the full tool definitions go out on every turn.
@@ -2112,12 +2533,13 @@ async function handleAnthropicMessages(req, env) {
             toolChoiceHint = `\nYou MUST call the "${getQwenNameForTool(tc.name, toolContext)}" tool.`;
          } else if (tc && typeof tc === 'object' && tc.type === 'auto') {
             toolChoiceHint = isFirstToolTurn
-               ? '\nYou MUST use at least one tool to answer this request. Do NOT respond with plain text only.'
-               : '\nUse a tool if needed, or respond in plain text if the task is complete or no tool is required.';
+               ? '\nIf the request needs files, commands or other actions, call the matching tool now. Answer in plain text only when no tool is needed.'
+               : followUpToolHint(rawToolMessages);
          } else if (isFirstToolTurn) {
-            toolChoiceHint = '\nYou MUST use at least one tool to answer this request. Do NOT respond with plain text only.';
+            // "auto" lets the model answer in text; a greeting must not force a tool call.
+            toolChoiceHint = '\nIf the request needs files, commands or other actions, call the matching tool now. Answer in plain text only when no tool is needed.';
          } else {
-            toolChoiceHint = '\nUse a tool if needed, or respond in plain text if the task is complete or no tool is required.';
+            toolChoiceHint = followUpToolHint(rawToolMessages);
          }
 
          systemPrompt = [systemPrompt, toolPrompt, toolChoiceHint].filter(Boolean).join('\n');
@@ -2167,7 +2589,7 @@ async function handleAnthropicMessages(req, env) {
                   if (block.is_error) {
                      parts.push(`Tool "${toolName}" error:\n${resultContent || 'unknown error'}`);
                   } else {
-                     parts.push(`Tool "${toolName}" returned:\n${resultContent || '(empty)'}`);
+                     parts.push(`Tool "${toolName}" returned:\n${trimNumberedTail(resultContent) || '(empty)'}`);
                   }
                }
             }
@@ -2225,7 +2647,7 @@ async function handleAnthropicMessages(req, env) {
          const status = upstreamErrorStatus(upstreamResponse.status);
          const error = anthropicError(status, rawParsed || `Upstream returned ${upstreamResponse.status}`);
          error.body.error.type = status === 429 ? 'rate_limit_error' : 'api_error';
-         return json(error.status, error.body, status === 429 ? RATE_LIMIT_HEADERS : undefined);
+         return json(error.status, error.body, status === 429 ? rateLimitHeaders(upstreamResponse) : undefined);
       }
 
       if (toolState.hasTools) {
@@ -2248,10 +2670,7 @@ async function handleAnthropicMessages(req, env) {
    }
 }
 
-// ---- OpenAI Responses API (used by Codex CLI) -------------------------------
-// Translates a Responses request into a Chat Completions request, runs it
-// through handleOpenAIChatCompletions (tools, context budget, repair), then
-// converts the result back into Responses output items / SSE events.
+// OpenAI Responses API (Codex), served through handleOpenAIChatCompletions.
 
 function responsesContentText(content) {
    if (typeof content === 'string') return content;
@@ -2260,16 +2679,64 @@ function responsesContentText(content) {
       .map(part => {
          if (typeof part === 'string') return part;
          if (part && typeof part.text === 'string') return part.text;
+         if (part && typeof part.refusal === 'string') return part.refusal;
          return '';
       })
       .filter(Boolean)
       .join('\n');
 }
 
+// Replaces Codex apply_patch with write_file, run as an exec_command heredoc.
+const WRITE_FILE_TOOL = {
+   type: 'function',
+   function: {
+      name: 'write_file',
+      description: 'Create or overwrite a text file with the given content.',
+      parameters: {
+         type: 'object',
+         properties: { path: { type: 'string' }, content: { type: 'string' } },
+         required: ['path', 'content']
+      }
+   }
+};
+const HEREDOC_MARK = '__CJ_EOF__';
+const HEREDOC_MARK_RE = /^__CJ_EOF__(?:_\d+)?$/;
+
+function shellQuote(value) {
+   return `'${String(value).replace(/'/g, `'\\''`)}'`;
+}
+
+function writeFileCommand(path, content) {
+   let text = String(content ?? '');
+   const target = shellQuote(path);
+   const mkdir = `mkdir -p -- "$(dirname -- ${target})"`;
+   if (!text) return `${mkdir} && : > ${target}`;
+   if (text.endsWith('\n')) text = text.slice(0, -1);
+   let mark = HEREDOC_MARK;
+   const lines = new Set(text.split('\n'));
+   for (let i = 1; lines.has(mark); i++) mark = `${HEREDOC_MARK}_${i}`;
+   return `${mkdir} && cat > ${target} <<'${mark}'\n${text}\n${mark}`;
+}
+
+// Inverse of writeFileCommand, so history shows the model its own write_file call.
+function parseWriteFileCommand(cmd) {
+   if (typeof cmd !== 'string') return null;
+   const quoted = "'((?:[^']|'\\\\'')*)'";
+   const head = `^mkdir -p -- "\\$\\(dirname -- '(?:[^']|'\\\\'')*'\\)" && `;
+   const empty = cmd.match(new RegExp(`${head}: > ${quoted}$`));
+   if (empty) return { path: empty[1].replace(/'\\''/g, "'"), content: '' };
+   const match = cmd.match(new RegExp(`${head}cat > ${quoted} <<'(__CJ_EOF__(?:_\\d+)?)'\\n([\\s\\S]*)\\n\\2$`));
+   if (!match || !HEREDOC_MARK_RE.test(match[2])) return null;
+   return { path: match[1].replace(/'\\''/g, "'"), content: match[3] };
+}
+
 function responsesToChatBody(body) {
    const messages = [];
-   if (typeof body.instructions === 'string' && body.instructions.trim()) {
-      messages.push({ role: 'system', content: body.instructions });
+   const instructions = typeof body.instructions === 'string' ? [body.instructions]
+      : Array.isArray(body.instructions) ? body.instructions.map(item => typeof item === 'string' ? item : responsesContentText(item?.content))
+      : [];
+   for (const text of instructions) {
+      if (typeof text === 'string' && text.trim()) messages.push({ role: 'system', content: text });
    }
 
    const input = typeof body.input === 'string'
@@ -2285,27 +2752,36 @@ function responsesToChatBody(body) {
          const role = item.role === 'developer' || item.role === 'system' ? 'system' : item.role === 'assistant' ? 'assistant' : 'user';
          messages.push({ role, content: text });
       } else if (type === 'function_call') {
-         const call = {
-            id: item.call_id || item.id,
-            type: 'function',
-            function: { name: item.name, arguments: typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments || {}) }
-         };
+         if (typeof item.name !== 'string' || !item.name.trim()) continue;
+         let name = item.name;
+         let args = typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments || {});
+         if (name === 'exec_command') {
+            const write = parseWriteFileCommand(normalizeToolArguments(args).cmd);
+            if (write) { name = 'write_file'; args = JSON.stringify(write); }
+         }
+         const call = { id: item.call_id || item.id, type: 'function', function: { name, arguments: args } };
          const last = messages[messages.length - 1];
-         if (last && last.role === 'assistant' && Array.isArray(last.tool_calls)) last.tool_calls.push(call);
+         if (last && last.role === 'assistant') (last.tool_calls = last.tool_calls || []).push(call);
          else messages.push({ role: 'assistant', content: null, tool_calls: [call] });
       } else if (type === 'function_call_output') {
-         const output = typeof item.output === 'string' ? item.output : responsesContentText(item.output) || JSON.stringify(item.output ?? '');
-         messages.push({ role: 'tool', tool_call_id: item.call_id, content: output });
+         const raw = item.output;
+         const output = typeof raw === 'string' ? raw
+            : Array.isArray(raw) ? responsesContentText(raw)
+            : raw === null || raw === undefined ? ''
+            : JSON.stringify(raw);
+         messages.push({ role: 'tool', tool_call_id: item.call_id || item.id, content: output });
       }
    }
 
-   // Only plain function tools can be expressed to the model; namespaces and
-   // built-ins (web_search, ...) are dropped.
+   // Only plain function tools are kept.
    const tools = Array.isArray(body.tools)
       ? body.tools
          .filter(t => t && t.type === 'function' && typeof t.name === 'string')
          .map(t => ({ type: 'function', function: { name: t.name, description: t.description || '', parameters: t.parameters || { type: 'object', properties: {} } } }))
       : [];
+
+   const names = new Set(tools.map(t => t.function.name));
+   if (names.has('exec_command') && !names.has('write_file')) tools.push(WRITE_FILE_TOOL);
 
    let toolChoice = body.tool_choice;
    if (toolChoice && typeof toolChoice === 'object' && toolChoice.type === 'function' && toolChoice.name) {
@@ -2323,10 +2799,10 @@ function responsesToChatBody(body) {
    return chatBody;
 }
 
-function chatResultToResponsesOutput(chat) {
+function chatResultToResponsesOutput(chat, clientHasWriteFile = true) {
    const message = chat?.choices?.[0]?.message || {};
    const output = [];
-   const text = typeof message.content === 'string' ? message.content.trim() : '';
+   const text = typeof message.content === 'string' && message.content.trim() ? message.content : '';
    if (text) {
       output.push({
          type: 'message',
@@ -2337,12 +2813,20 @@ function chatResultToResponsesOutput(chat) {
       });
    }
    for (const call of message.tool_calls || []) {
+      let name = call.function?.name;
+      let args = typeof call.function?.arguments === 'string' ? call.function.arguments : JSON.stringify(call.function?.arguments || {});
+      const writeArgs = name === 'write_file' && clientHasWriteFile === false ? normalizeToolArguments(args) : null;
+      if (writeArgs && typeof writeArgs.path === 'string' && writeArgs.path.trim()) {
+         const { path, content } = writeArgs;
+         name = 'exec_command';
+         args = JSON.stringify({ cmd: writeFileCommand(path, content) });
+      }
       output.push({
          type: 'function_call',
          id: `fc_${Math.random().toString(36).slice(2, 12)}`,
          call_id: call.id || `call_${Math.random().toString(36).slice(2, 12)}`,
-         name: call.function?.name,
-         arguments: typeof call.function?.arguments === 'string' ? call.function.arguments : JSON.stringify(call.function?.arguments || {}),
+         name,
+         arguments: args,
          status: 'completed'
       });
    }
@@ -2367,7 +2851,7 @@ function responsesStream(responseObj) {
    let seq = 0;
    const events = [];
    const emit = (type, data) => events.push(`event: ${type}\ndata: ${JSON.stringify({ type, sequence_number: seq++, ...data })}\n\n`);
-   const base = { ...responseObj, status: 'in_progress', output: [] };
+   const base = { ...responseObj, status: 'in_progress', error: null, incomplete_details: null, output: [], usage: null };
 
    emit('response.created', { response: base });
    emit('response.in_progress', { response: base });
@@ -2376,19 +2860,125 @@ function responsesStream(responseObj) {
          const text = item.content[0].text;
          emit('response.output_item.added', { output_index: index, item: { ...item, status: 'in_progress', content: [] } });
          emit('response.content_part.added', { item_id: item.id, output_index: index, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } });
-         emit('response.output_text.delta', { item_id: item.id, output_index: index, content_index: 0, delta: text });
-         emit('response.output_text.done', { item_id: item.id, output_index: index, content_index: 0, text });
+         emit('response.output_text.delta', { item_id: item.id, output_index: index, content_index: 0, delta: text, logprobs: [] });
+         emit('response.output_text.done', { item_id: item.id, output_index: index, content_index: 0, text, logprobs: [] });
          emit('response.content_part.done', { item_id: item.id, output_index: index, content_index: 0, part: item.content[0] });
       } else {
          emit('response.output_item.added', { output_index: index, item: { ...item, status: 'in_progress', arguments: '' } });
          emit('response.function_call_arguments.delta', { item_id: item.id, output_index: index, delta: item.arguments });
-         emit('response.function_call_arguments.done', { item_id: item.id, output_index: index, arguments: item.arguments });
+         emit('response.function_call_arguments.done', { item_id: item.id, output_index: index, name: item.name, arguments: item.arguments });
       }
       emit('response.output_item.done', { output_index: index, item });
    });
-   emit(responseObj.status === 'failed' ? 'response.failed' : 'response.completed', { response: responseObj });
+   const finalEvent = { failed: 'response.failed', incomplete: 'response.incomplete' }[responseObj.status] || 'response.completed';
+   emit(finalEvent, { response: responseObj });
 
    return new Response(encoder.encode(events.join('')), {
+      status: 200,
+      headers: { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', ...corsHeaders() }
+   });
+}
+
+// Streams Chat Completions chunks as Responses events.
+async function responsesLiveStream(chatRes, responseObj) {
+   const reader = chatRes.body.getReader();
+   const decoder = new TextDecoder();
+   let buffer = '';
+   let ended = false;
+   const pending = [];
+   const drain = () => {
+      let index;
+      while ((index = buffer.indexOf('\n\n')) !== -1) {
+         const block = buffer.slice(0, index);
+         buffer = buffer.slice(index + 2);
+         for (const line of block.split('\n')) {
+            if (!line.startsWith('data:')) continue;
+            const data = line.slice(5).trim();
+            if (data === '[DONE]') { pending.push({ done: true }); continue; }
+            try { pending.push(JSON.parse(data)); } catch (e) { /* skip malformed event */ }
+         }
+      }
+   };
+   const next = async () => {
+      while (!pending.length && !ended) {
+         const { done, value } = await reader.read();
+         if (done) {
+            ended = true;
+            buffer += '\n\n';
+         } else {
+            buffer += decoder.decode(value, { stream: true });
+         }
+         drain();
+      }
+      return pending.shift() || null;
+   };
+
+   // An error in the first event is returned as JSON with its status.
+   const first = await next();
+   if (!first || first.error) {
+      await reader.cancel().catch(() => {});
+      const error = first?.error || { message: 'Upstream stream was empty', type: 'api_error' };
+      const status = error.type === 'invalid_request_error' ? 400 : error.code === 'upstream_timeout' ? 504 : 502;
+      return json(status, { error: { message: error.message, type: error.type || 'api_error', code: error.code ?? null } });
+   }
+
+   const { readable, writable } = new TransformStream();
+   const writer = writable.getWriter();
+   const encoder = new TextEncoder();
+   let seq = 0;
+   const emit = (type, data) => writer.write(encoder.encode(`event: ${type}\ndata: ${JSON.stringify({ type, sequence_number: seq++, ...data })}\n\n`));
+
+   (async () => {
+      try {
+         const base = { ...responseObj, status: 'in_progress', error: null, incomplete_details: null, output: [], usage: null };
+         await emit('response.created', { response: base });
+         await emit('response.in_progress', { response: base });
+         const itemId = `msg_${Math.random().toString(36).slice(2, 12)}`;
+         let text = '';
+         let started = false;
+         let finish = null;
+         let usage = null;
+         let failed = null;
+         for (let chunk = first; chunk && !chunk.done; chunk = await next()) {
+            if (chunk.error) { failed = chunk.error; break; }
+            if (chunk.usage) usage = chunk.usage;
+            const choice = chunk.choices?.[0];
+            if (choice?.finish_reason) finish = choice.finish_reason;
+            const delta = choice?.delta?.content;
+            if (!delta) continue;
+            if (!started) {
+               started = true;
+               await emit('response.output_item.added', { output_index: 0, item: { type: 'message', id: itemId, status: 'in_progress', role: 'assistant', content: [] } });
+               await emit('response.content_part.added', { item_id: itemId, output_index: 0, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } });
+            }
+            text += delta;
+            await emit('response.output_text.delta', { item_id: itemId, output_index: 0, content_index: 0, delta, logprobs: [] });
+         }
+         const output = [];
+         if (started) {
+            const part = { type: 'output_text', text, annotations: [] };
+            const item = { type: 'message', id: itemId, status: 'completed', role: 'assistant', content: [part] };
+            await emit('response.output_text.done', { item_id: itemId, output_index: 0, content_index: 0, text, logprobs: [] });
+            await emit('response.content_part.done', { item_id: itemId, output_index: 0, content_index: 0, part });
+            await emit('response.output_item.done', { output_index: 0, item });
+            output.push(item);
+         }
+         const final = { ...responseObj, output, usage: responsesUsage({ usage }) };
+         if (failed) {
+            await emit('response.failed', { response: { ...final, status: 'failed', error: { code: 'server_error', message: failed.message || 'Streaming error' } } });
+         } else if (finish === 'length') {
+            await emit('response.incomplete', { response: { ...final, status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } } });
+         } else {
+            await emit('response.completed', { response: final });
+         }
+      } catch (error) {
+         await emit('response.failed', { response: { ...responseObj, status: 'failed', error: { code: 'server_error', message: error.message || 'Streaming error' } } }).catch(() => {});
+      } finally {
+         await writer.close().catch(() => {});
+      }
+   })();
+
+   return new Response(readable, {
       status: 200,
       headers: { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', ...corsHeaders() }
    });
@@ -2400,8 +2990,9 @@ async function handleOpenAIResponses(req, env) {
 
    let body;
    try {
-      const rawBody = await req.text();
-      if (new TextEncoder().encode(rawBody).length > DEFAULT_MAX_BODY_BYTES) {
+      const read = await readBodyText(req);
+      const rawBody = read.text || '';
+      if (read.tooLarge) {
          return json(413, { error: { message: `Request body exceeds ${DEFAULT_MAX_BODY_BYTES} bytes`, type: 'invalid_request_error', code: 'body_too_large' } });
       }
       body = rawBody ? JSON.parse(rawBody) : {};
@@ -2412,14 +3003,17 @@ async function handleOpenAIResponses(req, env) {
       return json(400, { error: { message: 'Request body must be a JSON object', type: 'invalid_request_error' } });
    }
 
+   if (body.stream !== undefined && typeof body.stream !== 'boolean') {
+      return json(400, { error: { message: 'stream must be a boolean', type: 'invalid_request_error' } });
+   }
+
    const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : DEFAULT_MODEL;
    const chatBody = responsesToChatBody(body);
-   const headers = new Headers(req.headers);
-   headers.set('content-type', 'application/json');
-   const chatReq = new Request(new URL('/v1/chat/completions', req.url), { method: 'POST', headers, body: JSON.stringify(chatBody) });
-   const chatRes = await handleOpenAIChatCompletions(chatReq, env);
-   const chat = await chatRes.json().catch(() => null);
-
+   const headers = new Headers({ 'content-type': 'application/json' });
+   for (const name of ['authorization', 'x-api-key']) {
+      const value = req.headers.get(name);
+      if (value) headers.set(name, value);
+   }
    const responseObj = {
       id: `resp_${Math.random().toString(36).slice(2, 14)}`,
       object: 'response',
@@ -2430,22 +3024,49 @@ async function handleOpenAIResponses(req, env) {
       incomplete_details: null,
       parallel_tool_calls: false,
       tool_choice: body.tool_choice ?? 'auto',
-      tools: [],
+      tools: Array.isArray(body.tools) ? body.tools : [],
+      instructions: body.instructions ?? null,
+      metadata: body.metadata && typeof body.metadata === 'object' ? body.metadata : {},
+      temperature: typeof body.temperature === 'number' ? body.temperature : null,
+      top_p: typeof body.top_p === 'number' ? body.top_p : null,
       output: [],
       usage: null
    };
 
+   // Requests with tools are buffered; tool calls need the full answer.
+   const live = body.stream === true && !chatBody.tools;
+   if (live) {
+      chatBody.stream = true;
+      chatBody.stream_options = { include_usage: true };
+   }
+   const chatReq = new Request(new URL('/v1/chat/completions', req.url), { method: 'POST', headers, body: JSON.stringify(chatBody) });
+   const chatRes = await handleOpenAIChatCompletions(chatReq, env);
+   if (live && chatRes.ok && (chatRes.headers.get('content-type') || '').includes('event-stream')) {
+      return responsesLiveStream(chatRes, responseObj);
+   }
+   const chat = await chatRes.json().catch(() => null);
+
    if (!chatRes.ok || !chat || chat.error) {
       const message = chat?.error?.message || `Upstream request failed (${chatRes.status})`;
       if (chatRes.status === 429) {
-         return json(429, { error: { message, type: 'rate_limit_error', code: 'rate_limit_exceeded' } }, RATE_LIMIT_HEADERS);
+         return json(429, { error: { message, type: 'rate_limit_error', code: 'rate_limit_exceeded' } }, rateLimitHeaders(chatRes));
       }
-      if (body.stream !== true) return json(chatRes.ok ? 502 : chatRes.status, { error: { message, type: 'api_error' } });
+      // Client errors stay HTTP 4xx so they are not retried as server errors.
+      if (body.stream !== true || (chatRes.status >= 400 && chatRes.status < 500)) {
+         const status = chatRes.ok ? 502 : chatRes.status;
+         const type = chat?.error?.type || (status < 500 ? 'invalid_request_error' : 'api_error');
+         return json(status, { error: { message, type, code: chat?.error?.code ?? null } });
+      }
       return responsesStream({ ...responseObj, status: 'failed', error: { code: 'server_error', message } });
    }
 
-   responseObj.output = chatResultToResponsesOutput(chat);
+   const clientTools = Array.isArray(body.tools) ? body.tools : [];
+   responseObj.output = chatResultToResponsesOutput(chat, clientTools.some(t => t?.type === 'function' && t?.name === 'write_file'));
    responseObj.usage = responsesUsage(chat);
+   if (chat?.choices?.[0]?.finish_reason === 'length') {
+      responseObj.status = 'incomplete';
+      responseObj.incomplete_details = { reason: 'max_output_tokens' };
+   }
    if (body.stream === true) return responsesStream(responseObj);
    const outputText = responseObj.output
       .filter(item => item.type === 'message')
