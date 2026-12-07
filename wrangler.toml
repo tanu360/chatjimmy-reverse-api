@@ -1,5 +1,7 @@
 name = "jimmy"
 main = "chatjimmy.js"
+workers_dev = false
+preview_urls = false
 compatibility_date = "2025-12-01"
 
 [observability]
