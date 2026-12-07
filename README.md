@@ -45,7 +45,7 @@ This project is **unofficial** and not affiliated with chatjimmy.ai.
 - **Tool calling** — translates OpenAI/Anthropic tool calls via `<tool_calls>` XML injection
 - **Think block stripping** — removes `<|think|>` blocks from responses
 - **Stats passthrough** — token counts, speed metrics, TTFT in usage fields
-- **IP spoofing** — rotates through realistic residential IP ranges per request
+- **Upstream pacing** — a Durable Object queues all upstream calls (burst of 5, then one every 4s) to stay under chatjimmy's ~20 requests/min limit; an upstream 429 pauses the queue for its `Retry-After`
 - **Zero dependencies** — single file, pure Cloudflare Workers API
 - **Global edge** — deploys to 300+ Cloudflare edge locations
 
@@ -412,9 +412,9 @@ Client Request (OpenAI or Anthropic format)
                │
                ▼
 ┌──────────────────────────────┐
-│  IP Rotation                  │
-│  Random residential IP from   │
-│  300+ global ranges           │
+│  Upstream Gate (Durable Obj.) │
+│  FIFO pacing: burst 5, then   │
+│  1 per 4s; 429 if wait > 30s  │
 └──────────────┬───────────────┘
                │
                ▼
@@ -491,6 +491,11 @@ All configuration is via constants at the top of `chatjimmy.js`:
 | `DEFAULT_MAX_BODY_BYTES` | `1000000`     | Max request body size             |
 | `CONTEXT_TOKENS`         | `6144`        | Upstream context (prompt + output) |
 | `OUTPUT_RESERVE_TOKENS`  | `1280`        | Tokens kept free for the reply    |
+| `GATE_BURST`             | `5`           | Upstream calls allowed at once    |
+| `GATE_INTERVAL_MS`       | `4000`        | Pace after the burst              |
+| `GATE_MAX_WAIT_MS`       | `30000`       | Longer queue waits get a 429      |
+
+Worker vars `UPSTREAM_BURST` and `UPSTREAM_INTERVAL_MS` override the gate; `UPSTREAM_THROTTLE = "off"` disables it. The gate uses the `UPSTREAM_GATE` Durable Object binding in `wrangler.toml`; without it each isolate paces on its own.
 
 ---
 

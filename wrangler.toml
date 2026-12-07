@@ -6,3 +6,11 @@ compatibility_date = "2025-12-01"
 
 [observability]
 enabled = true
+
+[[durable_objects.bindings]]
+name = "UPSTREAM_GATE"
+class_name = "UpstreamGate"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["UpstreamGate"]

@@ -36,112 +36,6 @@ const TOOL_NAME_ALIASES = {
 const TOOL_REVERSE_ALIASES = Object.fromEntries(Object.entries(TOOL_NAME_ALIASES).map(([name, alias]) => [alias, name]));
 const TOOL_REFUSAL_RE = /Tool\s+["'`]?([A-Za-z0-9_.:-]+)["'`]?\s+(?:does\s+not\s+exists?|is\s+not\s+(?:available|registered))/i;
 
-const PUBLIC_IP_RANGES = [
-   // US — Comcast, AT&T, Verizon, Charter, Cox
-   [24, 0], [24, 1], [24, 30], [24, 34], [24, 128], [24, 218],
-   [50, 39], [50, 53], [50, 79], [50, 93], [50, 115], [50, 196],
-   [66, 30], [66, 56], [66, 87], [66, 176], [66, 214], [66, 229],
-   [68, 32], [68, 48], [68, 80], [68, 100], [68, 173], [68, 199],
-   [71, 56], [71, 80], [71, 172], [71, 198], [71, 224], [71, 247],
-   [73, 15], [73, 48], [73, 96], [73, 140], [73, 189], [73, 222],
-   [75, 64], [75, 80], [75, 134], [75, 176], [75, 210],
-   [76, 21], [76, 97], [76, 115], [76, 169], [76, 220],
-   [98, 14], [98, 37], [98, 116], [98, 193], [98, 213],
-   [99, 8], [99, 46], [99, 112], [99, 170], [99, 203],
-   // Europe — BT, Deutsche Telekom, Orange, Vodafone, Telefonica
-   [2, 24], [2, 56], [2, 96], [2, 152], [2, 200],
-   [5, 10], [5, 53], [5, 89], [5, 145], [5, 198],
-   [31, 13], [31, 46], [31, 132], [31, 172], [31, 204],
-   [37, 24], [37, 76], [37, 120], [37, 156], [37, 210],
-   [46, 7], [46, 42], [46, 105], [46, 165], [46, 223],
-   [62, 24], [62, 56], [62, 140], [62, 176], [62, 220],
-   [77, 28], [77, 72], [77, 100], [77, 162], [77, 234],
-   [78, 32], [78, 85], [78, 120], [78, 188], [78, 240],
-   [79, 18], [79, 66], [79, 130], [79, 184], [79, 220],
-   [80, 14], [80, 56], [80, 98], [80, 176], [80, 234],
-   [81, 12], [81, 64], [81, 128], [81, 176], [81, 220],
-   [82, 20], [82, 68], [82, 132], [82, 192], [82, 240],
-   [83, 16], [83, 77], [83, 144], [83, 200], [83, 240],
-   [84, 18], [84, 72], [84, 128], [84, 192], [84, 244],
-   [85, 16], [85, 76], [85, 140], [85, 192], [85, 240],
-   [86, 20], [86, 88], [86, 148], [86, 196], [86, 240],
-   [87, 18], [87, 76], [87, 138], [87, 196], [87, 240],
-   [88, 24], [88, 64], [88, 128], [88, 196], [88, 240],
-   [89, 16], [89, 64], [89, 130], [89, 188], [89, 240],
-   [90, 12], [90, 56], [90, 115], [90, 176], [90, 230],
-   [91, 18], [91, 64], [91, 128], [91, 188], [91, 235],
-   // Asia — NTT, KDDI, SoftBank, BSNL, Airtel, Jio, SK, KT
-   [1, 21], [1, 55], [1, 112], [1, 176], [1, 224],
-   [14, 32], [14, 96], [14, 128], [14, 192], [14, 224],
-   [27, 16], [27, 56], [27, 96], [27, 147], [27, 200],
-   [36, 37], [36, 66], [36, 71], [36, 255],
-   [39, 32], [39, 110], [39, 192],
-   [42, 48], [42, 96], [42, 200],
-   [43, 224], [43, 240], [43, 252],
-   [49, 15], [49, 44], [49, 128], [49, 204],
-   [58, 65], [58, 120], [58, 186], [58, 230],
-   [59, 16], [59, 80], [59, 144], [59, 200],
-   [60, 32], [60, 96], [60, 160], [60, 224],
-   [61, 16], [61, 80], [61, 144], [61, 200],
-   [101, 0], [101, 53], [101, 96], [101, 128],
-   [103, 5], [103, 48], [103, 96], [103, 145], [103, 200],
-   [106, 51], [106, 96], [106, 176], [106, 210],
-   [110, 36], [110, 93], [110, 172], [110, 224],
-   [111, 65], [111, 92], [111, 176], [111, 220],
-   [112, 64], [112, 133], [112, 196],
-   [113, 52], [113, 96], [113, 160], [113, 203],
-   [114, 32], [114, 79], [114, 128], [114, 200],
-   [115, 42], [115, 96], [115, 160], [115, 220],
-   [116, 48], [116, 96], [116, 193], [116, 240],
-   [117, 18], [117, 96], [117, 136], [117, 200],
-   [118, 32], [118, 96], [118, 163], [118, 220],
-   [119, 30], [119, 82], [119, 148], [119, 200],
-   [121, 58], [121, 128], [121, 176], [121, 240],
-   [122, 50], [122, 100], [122, 168], [122, 224],
-   [123, 16], [123, 80], [123, 148], [123, 200],
-   [124, 36], [124, 100], [124, 168], [124, 240],
-   [125, 24], [125, 96], [125, 160], [125, 224],
-   [126, 32], [126, 100], [126, 160], [126, 220],
-   // South America — Claro, Vivo, Telmex, Movistar
-   [138, 36], [138, 94], [138, 185], [138, 219],
-   [143, 0], [143, 106], [143, 208],
-   [146, 164], [146, 196], [146, 230],
-   [148, 72], [148, 120], [148, 220],
-   [152, 168], [152, 200], [152, 240],
-   [157, 48], [157, 100], [157, 186],
-   [161, 18], [161, 132], [161, 230],
-   [168, 196], [168, 227], [168, 245],
-   [170, 51], [170, 82], [170, 150], [170, 231],
-   [177, 18], [177, 36], [177, 66], [177, 96], [177, 128], [177, 200],
-   [179, 20], [179, 48], [179, 96], [179, 160], [179, 220],
-   [181, 16], [181, 48], [181, 96], [181, 176], [181, 224],
-   [186, 28], [186, 72], [186, 148], [186, 196], [186, 232],
-   [187, 16], [187, 48], [187, 96], [187, 176], [187, 224],
-   [189, 16], [189, 48], [189, 96], [189, 176], [189, 224],
-   [190, 16], [190, 48], [190, 96], [190, 176], [190, 224],
-   [191, 16], [191, 48], [191, 96], [191, 176], [191, 220],
-   // Africa / Middle East — MTN, Safaricom, Etisalat, STC, Turkcell
-   [41, 33], [41, 72], [41, 138], [41, 190], [41, 220],
-   [105, 16], [105, 48], [105, 96], [105, 176], [105, 224],
-   [154, 16], [154, 48], [154, 96], [154, 160],
-   [156, 0], [156, 38], [156, 155], [156, 200],
-   [160, 16], [160, 120], [160, 218],
-   [196, 16], [196, 46], [196, 96], [196, 176], [196, 216],
-   [197, 16], [197, 48], [197, 96], [197, 155], [197, 210],
-   // Oceania — Telstra, Optus, Spark NZ
-   [1, 128], [1, 144], [1, 160],
-   [49, 176], [49, 195],
-   [58, 28], [58, 162],
-   [101, 160], [101, 176],
-   [110, 140], [110, 174],
-   [120, 16], [120, 88], [120, 144],
-   [121, 44], [121, 200],
-   [122, 56], [122, 148],
-   [124, 148], [124, 188],
-   [144, 130], [144, 132], [144, 135],
-   [203, 16], [203, 32], [203, 56], [203, 96], [203, 128], [203, 176], [203, 220]
-];
-
 function cleanSchema(schema) {
    if (!schema || typeof schema !== 'object') return schema;
    const STRIP_TOP = ['$schema', 'title', 'additionalProperties'];
@@ -1649,6 +1543,114 @@ function anthropicStreamError(message) {
    );
 }
 
+const CHAT_HEADERS = {
+   'Content-Type': 'application/json',
+   'Accept': '*/*',
+   'Origin': 'https://chatjimmy.ai',
+   'Referer': 'https://chatjimmy.ai/',
+   'User-Agent': 'Mozilla/5.0 (Linux; Android 13; SM-G981B) AppleWebKit/537.36'
+};
+
+// Upstream allows ~20 requests per sliding 60s per IP and counts rejected ones,
+// so calls are paced below that: a burst of 5, then one every 4s, in FIFO order.
+const GATE_INTERVAL_MS = 4000;
+const GATE_BURST = 5;
+const GATE_MAX_WAIT_MS = 30000;
+
+// GCRA: each grant moves the theoretical arrival time on by one interval.
+class RateGate {
+   constructor(intervalMs = GATE_INTERVAL_MS, burst = GATE_BURST) {
+      this.interval = intervalMs;
+      this.tolerance = Math.max(0, burst - 1) * intervalMs;
+      this.tat = 0;
+      this.blockedUntil = 0;
+   }
+
+   acquire(now, maxWait = GATE_MAX_WAIT_MS) {
+      const tat = Math.max(this.tat, now);
+      const at = Math.max(tat - this.tolerance, this.blockedUntil, now);
+      const wait = at - now;
+      if (wait > maxWait) return { ok: false, wait };
+      this.tat = Math.max(tat, at) + this.interval;
+      return { ok: true, wait };
+   }
+
+   block(now, ms) {
+      this.blockedUntil = Math.max(this.blockedUntil, now + ms);
+      this.tat = Math.max(this.tat, this.blockedUntil + this.tolerance);
+   }
+}
+
+// One gate for all isolates; the in-isolate gate is the fallback without the binding.
+export class UpstreamGate {
+   constructor(ctx, env) {
+      this.gates = new Map();
+   }
+
+   async fetch(request) {
+      const url = new URL(request.url);
+      const interval = Number(url.searchParams.get('interval')) || GATE_INTERVAL_MS;
+      const burst = Number(url.searchParams.get('burst')) || GATE_BURST;
+      const gate = localGate(this.gates, interval, burst);
+      const now = Date.now();
+      if (url.pathname === '/block') {
+         gate.block(now, Number(url.searchParams.get('ms')) || 60000);
+         return new Response('ok');
+      }
+      return Response.json(gate.acquire(now, Number(url.searchParams.get('max')) || GATE_MAX_WAIT_MS));
+   }
+}
+
+const isolateGates = new Map();
+
+function localGate(gates, interval, burst) {
+   const key = `${interval}/${burst}`;
+   if (!gates.has(key)) gates.set(key, new RateGate(interval, burst));
+   return gates.get(key);
+}
+
+function gateConfig(env) {
+   return {
+      off: env?.UPSTREAM_THROTTLE === 'off',
+      interval: Number(env?.UPSTREAM_INTERVAL_MS) || GATE_INTERVAL_MS,
+      burst: Number(env?.UPSTREAM_BURST) || GATE_BURST
+   };
+}
+
+async function gateCall(env, path, params) {
+   const { interval, burst } = gateConfig(env);
+   const query = new URLSearchParams({ interval, burst, ...params });
+   if (env?.UPSTREAM_GATE) {
+      try {
+         const stub = env.UPSTREAM_GATE.get(env.UPSTREAM_GATE.idFromName('chatjimmy'));
+         const res = await stub.fetch(`https://gate${path}?${query}`);
+         return path === '/acquire' ? await res.json() : null;
+      } catch (e) { /* fall back to the isolate gate */ }
+   }
+   const gate = localGate(isolateGates, interval, burst);
+   if (path === '/block') return gate.block(Date.now(), Number(params.ms));
+   return gate.acquire(Date.now(), Number(params.max));
+}
+
+function retryAfterMs(response) {
+   const value = Number(response.headers.get('retry-after'));
+   return Number.isFinite(value) && value > 0 ? value * 1000 : 60000;
+}
+
+// Waits for a gate slot, then posts the fitted request to chatjimmy.
+async function sendChat(env, requestBody) {
+   if (!gateConfig(env).off) {
+      const slot = await gateCall(env, '/acquire', { max: GATE_MAX_WAIT_MS });
+      if (!slot?.ok) {
+         return new Response('Too Many Requests', { status: 429, headers: { 'retry-after': String(Math.max(1, Math.ceil((slot?.wait || 1000) / 1000))) } });
+      }
+      if (slot.wait > 0) await new Promise(resolve => setTimeout(resolve, slot.wait));
+   }
+   const response = await fetchUpstream(CHAT_URL, { method: 'POST', headers: CHAT_HEADERS, body: JSON.stringify(fitJimmyRequest(requestBody)) });
+   if (response.status === 429 && !gateConfig(env).off) await gateCall(env, '/block', { ms: retryAfterMs(response) });
+   return response;
+}
+
 async function fetchUpstream(url, init) {
    const controller = new AbortController();
    const timeout = setTimeout(() => controller.abort(), DEFAULT_TIMEOUT_MS);
@@ -2384,25 +2386,7 @@ async function handleOpenAIChatCompletions(req, env) {
       if (Array.isArray(body.stop)) upstreamRequest.chatOptions.stopSequences = body.stop.filter(value => typeof value === 'string' && value);
       else if (typeof body.stop === 'string' && body.stop) upstreamRequest.chatOptions.stopSequences = [body.stop];
 
-      const range = PUBLIC_IP_RANGES[Math.floor(Math.random() * PUBLIC_IP_RANGES.length)];
-      const fakeIp = `${range[0]}.${range[1]}.${Math.floor(Math.random() * 255)}.${Math.floor(Math.random() * 254) + 1}`;
-      const upstreamHeaders = {
-         'Content-Type': 'application/json',
-         'Accept': '*/*',
-         'Origin': 'https://chatjimmy.ai',
-         'Referer': 'https://chatjimmy.ai/',
-         'User-Agent': 'Mozilla/5.0 (Linux; Android 13; SM-G981B) AppleWebKit/537.36',
-         'X-Forwarded-For': fakeIp,
-         'X-Real-IP': fakeIp,
-         'True-Client-IP': fakeIp,
-         'X-Client-IP': fakeIp,
-         'Forwarded': `for=${fakeIp}`
-      };
-      const sendUpstream = (requestBody) => fetchUpstream(CHAT_URL, {
-         method: 'POST',
-         headers: upstreamHeaders,
-         body: JSON.stringify(fitJimmyRequest(requestBody))
-      });
+      const sendUpstream = (requestBody) => sendChat(env, requestBody);
       const upstreamResponse = await sendUpstream(upstreamRequest);
 
       if (!upstreamResponse.ok) {
@@ -2605,8 +2589,6 @@ async function handleAnthropicMessages(req, env) {
       }
 
       const topK = Number.parseInt(String(body.top_k ?? DEFAULT_TOP_K), 10);
-      const range = PUBLIC_IP_RANGES[Math.floor(Math.random() * PUBLIC_IP_RANGES.length)];
-      const fakeIp = `${range[0]}.${range[1]}.${Math.floor(Math.random() * 255)}.${Math.floor(Math.random() * 254) + 1}`;
       const selectedModel = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : DEFAULT_MODEL;
       const jimmyRequest = {
          messages,
@@ -2623,23 +2605,7 @@ async function handleAnthropicMessages(req, env) {
       if (typeof body.max_tokens === 'number') jimmyRequest.chatOptions.maxTokens = body.max_tokens;
       if (Array.isArray(body.stop_sequences)) jimmyRequest.chatOptions.stopSequences = body.stop_sequences.filter(value => typeof value === 'string' && value);
 
-      const upstreamHeaders = {
-         'Content-Type': 'application/json',
-         'Accept': '*/*',
-         'Origin': 'https://chatjimmy.ai',
-         'Referer': 'https://chatjimmy.ai/',
-         'User-Agent': 'Mozilla/5.0 (Linux; Android 13; SM-G981B) AppleWebKit/537.36',
-         'X-Forwarded-For': fakeIp,
-         'X-Real-IP': fakeIp,
-         'True-Client-IP': fakeIp,
-         'X-Client-IP': fakeIp,
-         'Forwarded': `for=${fakeIp}`
-      };
-      const sendUpstream = (requestBody) => fetchUpstream(CHAT_URL, {
-         method: 'POST',
-         headers: upstreamHeaders,
-         body: JSON.stringify(fitJimmyRequest(requestBody))
-      });
+      const sendUpstream = (requestBody) => sendChat(env, requestBody);
       const upstreamResponse = await sendUpstream(jimmyRequest);
 
       if (!upstreamResponse.ok) {
