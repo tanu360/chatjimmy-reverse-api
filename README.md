@@ -166,7 +166,7 @@ Keep `limit.context` large. The proxy fits every request into the 6,144-token up
 
 ### Client settings
 
-`/v1/models` reports the limits below in the fields OpenAI, OpenRouter, Anthropic and Gemini clients read (`context_length`, `max_input_tokens`, `inputTokenLimit`, `top_provider.max_completion_tokens`, ...). Apps that cannot read them need them set by hand:
+`/v1/models` reports the limits below in the fields OpenAI, OpenRouter, LiteLLM, Anthropic and Gemini clients read (`context_length`, `context_window_tokens`, `max_input_tokens`, `inputTokenLimit`, `maximum_output_tokens`, `top_provider.max_completion_tokens`, `supports_tools`, `supports_reasoning`, ...). Clients and plugins that build their model list from `/v1/models` pick them up. opencode itself does not: its built-in openai-compatible provider uses only the `models` block in its config, as above. Apps that cannot read the list need these values set by hand:
 
 | Setting                    | Value         | Why                                                                         |
 | -------------------------- | ------------- | --------------------------------------------------------------------------- |

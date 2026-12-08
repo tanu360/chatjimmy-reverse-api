@@ -3317,6 +3317,17 @@ function describeModel(id, ownedBy = 'chatjimmy') {
       max_tokens: ADVERTISED_OUTPUT_TOKENS,
       inputTokenLimit: ADVERTISED_CONTEXT_TOKENS,
       outputTokenLimit: ADVERTISED_OUTPUT_TOKENS,
+      input_token_limit: ADVERTISED_CONTEXT_TOKENS,
+      output_token_limit: ADVERTISED_OUTPUT_TOKENS,
+      context_window_tokens: ADVERTISED_CONTEXT_TOKENS,
+      maximum_output_tokens: ADVERTISED_OUTPUT_TOKENS,
+      input_modalities: ['text'],
+      output_modalities: ['text'],
+      supports_tools: true,
+      supports_function_calling: true,
+      supports_tool_choice: true,
+      supports_vision: false,
+      supports_reasoning: false,
       upstream_context_tokens: CONTEXT_TOKENS,
       architecture: { modality: 'text->text', input_modalities: ['text'], output_modalities: ['text'], tokenizer: 'Llama3' },
       top_provider: { context_length: ADVERTISED_CONTEXT_TOKENS, max_completion_tokens: ADVERTISED_OUTPUT_TOKENS, is_moderated: false },
@@ -3340,7 +3351,7 @@ async function listModels() {
    }
 }
 
-// One body that OpenAI, OpenRouter-style and Anthropic model-list clients all accept.
+// One body that OpenAI, OpenRouter, LiteLLM-style and Anthropic model-list clients all accept.
 async function handleModelsRequest() {
    const data = await listModels();
    return json(200, { object: 'list', data, has_more: false, first_id: data[0]?.id || null, last_id: data[data.length - 1]?.id || null });
