@@ -1552,18 +1552,19 @@ const CHAT_HEADERS = {
 };
 
 // Upstream allows ~20 requests per sliding 60s per IP and counts rejected ones,
-// so calls are paced below that: a burst of 5, then one every 4s, in FIFO order.
+// so calls are paced below that: a burst of 3, then one every 4s, in FIFO order.
 const GATE_INTERVAL_MS = 4000;
-const GATE_BURST = 5;
-const GATE_MAX_WAIT_MS = 30000;
+const GATE_BURST = 3;
+const GATE_MAX_WAIT_MS = 15000;
+const GATE_RPC_TIMEOUT_MS = 2000;
 
 // GCRA: each grant moves the theoretical arrival time on by one interval.
 class RateGate {
-   constructor(intervalMs = GATE_INTERVAL_MS, burst = GATE_BURST) {
+   constructor(intervalMs = GATE_INTERVAL_MS, burst = GATE_BURST, state = {}) {
       this.interval = intervalMs;
       this.tolerance = Math.max(0, burst - 1) * intervalMs;
-      this.tat = 0;
-      this.blockedUntil = 0;
+      this.tat = state.tat || 0;
+      this.blockedUntil = state.blockedUntil || 0;
    }
 
    acquire(now, maxWait = GATE_MAX_WAIT_MS) {
@@ -1579,57 +1580,75 @@ class RateGate {
       this.blockedUntil = Math.max(this.blockedUntil, now + ms);
       this.tat = Math.max(this.tat, this.blockedUntil + this.tolerance);
    }
-}
 
-// One gate for all isolates; the in-isolate gate is the fallback without the binding.
-export class UpstreamGate {
-   constructor(ctx, env) {
-      this.gates = new Map();
+   // A slot granted before a block must not fire inside it.
+   check(now) {
+      const wait = this.blockedUntil - now;
+      return wait > 0 ? { ok: false, wait } : { ok: true, wait: 0 };
    }
 
-   async fetch(request) {
-      const url = new URL(request.url);
-      const interval = Number(url.searchParams.get('interval')) || GATE_INTERVAL_MS;
-      const burst = Number(url.searchParams.get('burst')) || GATE_BURST;
-      const gate = localGate(this.gates, interval, burst);
-      const now = Date.now();
-      if (url.pathname === '/block') {
-         gate.block(now, Number(url.searchParams.get('ms')) || 60000);
-         return new Response('ok');
-      }
-      return Response.json(gate.acquire(now, Number(url.searchParams.get('max')) || GATE_MAX_WAIT_MS));
+   state() {
+      return { tat: this.tat, blockedUntil: this.blockedUntil };
    }
 }
 
-const isolateGates = new Map();
-
-function localGate(gates, interval, burst) {
-   const key = `${interval}/${burst}`;
-   if (!gates.has(key)) gates.set(key, new RateGate(interval, burst));
-   return gates.get(key);
+function positive(value, fallback) {
+   const n = Number(value);
+   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
 function gateConfig(env) {
    return {
       off: env?.UPSTREAM_THROTTLE === 'off',
-      interval: Number(env?.UPSTREAM_INTERVAL_MS) || GATE_INTERVAL_MS,
-      burst: Number(env?.UPSTREAM_BURST) || GATE_BURST
+      interval: positive(env?.UPSTREAM_INTERVAL_MS, GATE_INTERVAL_MS),
+      burst: positive(env?.UPSTREAM_BURST, GATE_BURST)
    };
 }
 
-async function gateCall(env, path, params) {
+function runGate(gate, path, now, params) {
+   if (path === '/block') return gate.block(now, positive(params.ms, 60000));
+   if (path === '/check') return gate.check(now);
+   return gate.acquire(now, positive(params.max, GATE_MAX_WAIT_MS));
+}
+
+// One gate for all isolates, persisted because an idle object hibernates after ~10s and loses memory.
+export class UpstreamGate {
+   constructor(ctx, env) {
+      this.storage = ctx.storage;
+      this.gates = new Map();
+   }
+
+   async fetch(request) {
+      const url = new URL(request.url);
+      const params = Object.fromEntries(url.searchParams);
+      const key = `${positive(params.interval, GATE_INTERVAL_MS)}/${positive(params.burst, GATE_BURST)}`;
+      if (!this.gates.has(key)) {
+         const [interval, burst] = key.split('/').map(Number);
+         this.gates.set(key, new RateGate(interval, burst, this.storage.kv.get(key)));
+      }
+      const gate = this.gates.get(key);
+      const result = runGate(gate, url.pathname, Date.now(), params);
+      if (url.pathname === '/block' || (url.pathname === '/acquire' && result.ok)) this.storage.kv.put(key, gate.state());
+      return Response.json(result ?? { ok: true });
+   }
+}
+
+const isolateGates = new Map();
+
+async function gateCall(env, path, params = {}) {
    const { interval, burst } = gateConfig(env);
-   const query = new URLSearchParams({ interval, burst, ...params });
    if (env?.UPSTREAM_GATE) {
       try {
          const stub = env.UPSTREAM_GATE.get(env.UPSTREAM_GATE.idFromName('chatjimmy'));
-         const res = await stub.fetch(`https://gate${path}?${query}`);
-         return path === '/acquire' ? await res.json() : null;
+         const query = new URLSearchParams({ interval, burst, ...params });
+         const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('gate timeout')), GATE_RPC_TIMEOUT_MS));
+         const res = await Promise.race([stub.fetch(`https://gate${path}?${query}`), timeout]);
+         if (res.ok) return await res.json();
       } catch (e) { /* fall back to the isolate gate */ }
    }
-   const gate = localGate(isolateGates, interval, burst);
-   if (path === '/block') return gate.block(Date.now(), Number(params.ms));
-   return gate.acquire(Date.now(), Number(params.max));
+   const key = `${interval}/${burst}`;
+   if (!isolateGates.has(key)) isolateGates.set(key, new RateGate(interval, burst));
+   return runGate(isolateGates.get(key), path, Date.now(), params) ?? { ok: true };
 }
 
 function retryAfterMs(response) {
@@ -1637,17 +1656,25 @@ function retryAfterMs(response) {
    return Number.isFinite(value) && value > 0 ? value * 1000 : 60000;
 }
 
+function gateRejection(wait) {
+   const seconds = Math.max(1, Math.ceil((wait || 1000) / 1000));
+   return new Response('Too Many Requests', { status: 429, headers: { 'retry-after': String(seconds) } });
+}
+
 // Waits for a gate slot, then posts the fitted request to chatjimmy.
 async function sendChat(env, requestBody) {
-   if (!gateConfig(env).off) {
+   const gated = !gateConfig(env).off;
+   if (gated) {
       const slot = await gateCall(env, '/acquire', { max: GATE_MAX_WAIT_MS });
-      if (!slot?.ok) {
-         return new Response('Too Many Requests', { status: 429, headers: { 'retry-after': String(Math.max(1, Math.ceil((slot?.wait || 1000) / 1000))) } });
+      if (!slot?.ok) return gateRejection(slot?.wait);
+      if (slot.wait > 0) {
+         await new Promise(resolve => setTimeout(resolve, slot.wait));
+         const still = await gateCall(env, '/check');
+         if (!still?.ok) return gateRejection(still?.wait);
       }
-      if (slot.wait > 0) await new Promise(resolve => setTimeout(resolve, slot.wait));
    }
    const response = await fetchUpstream(CHAT_URL, { method: 'POST', headers: CHAT_HEADERS, body: JSON.stringify(fitJimmyRequest(requestBody)) });
-   if (response.status === 429 && !gateConfig(env).off) await gateCall(env, '/block', { ms: retryAfterMs(response) });
+   if (response.status === 429 && gated) await gateCall(env, '/block', { ms: retryAfterMs(response) });
    return response;
 }
 
