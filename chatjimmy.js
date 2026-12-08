@@ -438,10 +438,38 @@ function unwrapMarkdownFence(text) {
 }
 
 function repairLooseToolJson(text) {
-   return String(text || '')
+   return balanceJsonBrackets(String(text || '')
       .trim()
       .replace(/"name="\s*/g, '"name": ')
-      .replace(/"(name|input|arguments|args|parameters)"\s*=\s*/g, '"$1": ');
+      .replace(/"(name|input|arguments|args|parameters)"\s*=\s*/g, '"$1": '));
+}
+
+// Closes brackets the model left open ("...}]}]}" for "...}]}}]"); strings are skipped.
+function balanceJsonBrackets(text) {
+   const closer = { '{': '}', '[': ']' };
+   const stack = [];
+   let out = '';
+   let inString = false;
+   for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (inString) {
+         out += ch;
+         if (ch === '\\') { out += text[++i] ?? ''; continue; }
+         if (ch === '"') inString = false;
+         continue;
+      }
+      if (ch === '"') inString = true;
+      else if (ch === '{' || ch === '[') stack.push(ch);
+      else if (ch === '}' || ch === ']') {
+         if (!stack.length) continue;
+         while (stack.length && closer[stack[stack.length - 1]] !== ch && stack.some(open => closer[open] === ch)) out += closer[stack.pop()];
+         if (!stack.length || closer[stack[stack.length - 1]] !== ch) continue;
+         stack.pop();
+      }
+      out += ch;
+   }
+   while (stack.length) out += closer[stack.pop()];
+   return out;
 }
 
 function getToolCallInput(payload) {
@@ -927,6 +955,21 @@ const SUMMARY_REQUEST_RE = /summari[sz]e the conversation|detailed summary of th
 const SMALL_TALK_RE = /^(hi+|hey+|hello+|hola|yo|namaste|sup|gm|good (morning|afternoon|evening|night)|thanks?( you)?|thx|ty|bye)( (there|bro|buddy|man|all|everyone))?[\s!.?,]*$/i;
 const SMALL_TALK_HINT = '\nThe user\'s last message is small talk. Reply briefly and naturally in plain text. Do not repeat these instructions or the environment details.';
 const SUMMARY_SYSTEM = 'Write the summary the last message asks for. Use only what the user and assistant actually said and did in this conversation; do not invent goals, files or next steps.';
+
+// Small talk keeps a short persona prompt whole, but only the opening of a long agent prompt,
+// whose tail (instruction files, skill lists) the model otherwise starts talking about.
+const SMALL_TALK_SYSTEM_CHARS = 800;
+
+function smallTalkSystem(text) {
+   text = String(text || '').replace(/^x-anthropic-billing-header:.*$\n?/gm, '').trim();
+   if (text.length <= CLIENT_SYSTEM_MAX_CHARS) return text;
+   let head = '';
+   for (const line of text.split('\n')) {
+      if (head.length + line.length + 1 > SMALL_TALK_SYSTEM_CHARS) break;
+      head += (head ? '\n' : '') + line;
+   }
+   return head || text.slice(0, SMALL_TALK_SYSTEM_CHARS);
+}
 
 function lastUserText(messages) {
    const last = Array.isArray(messages) ? messages[messages.length - 1] : null;
@@ -1883,7 +1926,16 @@ async function collectToolResultWithRetry(firstResponse, upstreamRequest, sendUp
       toolResult = buildToolResultFromJimmyRaw(raw, toolState.toolContext, toolState.recentToolHistory);
    }
 
-   return suppressRepeatedToolCallLoop(dropInvalidToolCall(toolResult));
+   return fillEmptyToolResult(suppressRepeatedToolCallLoop(dropInvalidToolCall(toolResult)));
+}
+
+// A reply with neither text nor a tool call leaves clients stuck on an empty turn.
+function fillEmptyToolResult(toolResult) {
+   if (toolResult.toolCalls?.length || String(toolResult.textContent || '').trim()) return toolResult;
+   const text = toolResult.issue
+      ? 'I could not produce a valid tool call for that. Please try again or rephrase the request.'
+      : 'I have nothing to add. Please tell me what to do next.';
+   return { ...toolResult, textContent: text, issue: null };
 }
 
 function formatOpenAIToolResponse(toolResult, requestModel) {
@@ -2582,7 +2634,7 @@ async function handleOpenAIChatCompletions(req, env) {
       const clientSystemText = [requestSystemPrompt, ...systemPrompts].filter(Boolean).join('\n');
       const clientSystemPrompt = mode === 'summary'
          ? [SUMMARY_SYSTEM, environmentBlock(clientSystemText)].filter(Boolean).join('\n')
-         : compactClientSystem(clientSystemText);
+         : mode === 'smalltalk' ? smallTalkSystem(clientSystemText) : compactClientSystem(clientSystemText);
       const systemPrompt = [clientSystemPrompt, toolSystemPrompt, toolChoiceHint, mode === 'smalltalk' ? SMALL_TALK_HINT : ''].filter(Boolean).join('\n');
       const upstreamRequest = {
          messages: chatMessages,
@@ -2720,7 +2772,7 @@ async function handleAnthropicMessages(req, env) {
       if (inlineSystem) systemPrompt = [systemPrompt, inlineSystem].filter(Boolean).join('\n');
       systemPrompt = mode === 'summary'
          ? [SUMMARY_SYSTEM, environmentBlock(systemPrompt)].filter(Boolean).join('\n')
-         : compactClientSystem(systemPrompt);
+         : mode === 'smalltalk' ? smallTalkSystem(systemPrompt) : compactClientSystem(systemPrompt);
 
       if (toolsProvided && (toolsOn || toolChoiceNone)) {
          // Upstream is stateless, so the full tool definitions go out on every turn.
