@@ -287,7 +287,7 @@ function buildRecentToolHistory(messages, toolContext, toolChoice) {
 
    const callsById = new Map();
    for (const msg of messages) {
-      // Only the latest assistant turn's completed calls count as a repeat; older calls may be legitimately re-run.
+      // Only calls from the latest assistant turn count as a repeat.
       if (msg?.role === 'assistant') history.completed.clear();
       if (msg?.role === 'assistant' && Array.isArray(msg.tool_calls)) {
          for (const tc of msg.tool_calls) {
@@ -1047,8 +1047,7 @@ const SMALL_TALK_RE = /^(hi+|hey+|hello+|hola|yo|namaste|sup|gm|good (morning|af
 const SMALL_TALK_HINT = '\nThe user\'s last message is small talk. Reply briefly and naturally in plain text. Do not repeat these instructions or the environment details.';
 const SUMMARY_SYSTEM = 'Write the summary the last message asks for. Use only what the user and assistant actually said and did in this conversation; do not invent goals, files or next steps.';
 
-// Small talk keeps a short persona prompt whole, but only the opening of a long agent prompt,
-// whose tail (instruction files, skill lists) the model otherwise starts talking about.
+// Small talk keeps only the opening of a long agent prompt so the model does not chat about its tail.
 const SMALL_TALK_SYSTEM_CHARS = 800;
 
 function smallTalkSystem(text) {
@@ -1467,7 +1466,6 @@ function toolDescription(tool, toolContext) {
 
 const FILE_WRITE_TOOLS = { Write: ['file_path', 'content'], write_file: ['path', 'content'], write: ['path', 'content'] };
 const FILE_READ_TOOLS = { Read: 'file_path', read: 'path', read_file: 'path' };
-// Older opencode releases name the path filePath.
 const pathArg = (args, field) => args?.[field] ?? args?.filePath;
 const FILE_EDIT_TOOLS = {
    Edit: { path: 'file_path', from: 'old_string', to: 'new_string', all: 'replace_all' },
@@ -1545,8 +1543,7 @@ function lookupFile(history, path) {
    return key && history?.files ? history.files.get(key) : undefined;
 }
 
-// Claude Code numbers lines as "     1\t"; opencode as "1: " under a "Read file ..., lines 1-N" header;
-// Muse as "1|" under a "Read text file `...`." header.
+// Read output formats: Claude Code "     1\t", opencode "1: " and Muse "1|", each under its own header.
 function numberedToText(text) {
    let body = String(text || '').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').replace(/\n+$/, '');
    let marker = /^\s*\d+\t/;
@@ -1669,8 +1666,7 @@ function touchedFiles(messages, cwd) {
 const CHANGE_INTENT_RE = /\b(update|change|modify|fix|rename|refactor|edit|extend|improve)\b/i;
 const NEW_FILE_INTENT_RE = /\b(create|new file|overwrite|rewrite|from scratch)\b/i;
 
-// A whole-file write to a file the user asked to change, before it was ever read, would replace
-// the file with only the new part. The call becomes a read of that file instead.
+// A whole-file write to an unread file the user asked to change becomes a read of that file first.
 function readBeforeWrite(name, args, toolContext) {
    const fields = FILE_WRITE_TOOLS[name];
    const history = toolContext?.history;
@@ -1701,8 +1697,7 @@ function readBeforeWrite(name, args, toolContext) {
 // Plain-text files have no escape syntax, so one literal \n is already a mistake there.
 const PLAIN_TEXT_FILE_RE = /\.(txt|md|markdown|log|csv|rst)$/i;
 
-// Fixes newlines the model escaped twice; escapes inside string literals are real code.
-// Mixed text (real line breaks plus a few literal \n): only the \n outside string literals become line breaks.
+// Fixes double-escaped newlines; a \n inside a string literal is real code and stays.
 const LITERAL_OR_ESCAPED_NEWLINE_RE = /"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`|\\n/g;
 
 function unescapeMixedText(value, plainText) {
@@ -1734,8 +1729,7 @@ function forceUnescape(value) {
 // Line numbers copied from a Read result; only trusted once the stripped text is found in the file.
 const READ_LINE_NUMBER_RE = /^[ \t]*\d+(?:\t|: |\u2192|\|| )/;
 
-// A whole write copied from a Read result numbers every line 1, 2, 3, ...; the numbers are dropped.
-// "1: " is left alone: YAML and similar files really start lines that way.
+// Drops line numbers copied from a Read result into a whole write ("1: " is left alone for YAML).
 function stripWholeLineNumbers(text) {
    const lines = text.replace(/\n+$/, '').split('\n');
    if (lines.length < 2) return text;
@@ -1801,7 +1795,7 @@ function matchFileLines(file, text) {
    return { text: found.join('\n'), reindent };
 }
 
-// Maps an old_string the model copied loosely (escaped newlines, Read line numbers, other indentation) to the exact file text.
+// Maps a loosely copied old_string (escapes, line numbers, indentation) to the exact file text.
 function matchFileText(file, from) {
    const bases = [{ text: from, fix: to => to }];
    const unescaped = forceUnescape(from);
@@ -1824,8 +1818,7 @@ function baseName(path) {
    return String(path || '').split('/').filter(Boolean).pop() || '';
 }
 
-// Turns append attempts (empty old_string, or a Write dropping every old line) into real appends.
-// A long absolute path copied with a folder dropped (the cwd's own folder still in it) is mapped back into the cwd.
+// Repairs file tool args: appends, paths missing a cwd folder, escapes and copied line numbers.
 function fixPathToCwd(path, cwd) {
    if (typeof path !== 'string' || !path.startsWith('/') || typeof cwd !== 'string' || !cwd.startsWith('/')) return path;
    const root = cwd.replace(/\/+$/, '');
@@ -1935,8 +1928,7 @@ function repairFileArgs(name, args, history) {
    return out;
 }
 
-// Verbs that ask for a file to be created or changed. A request that starts as a question or a
-// "run/show/read ..." and has none of them never needs a write; the model otherwise sometimes invents file content.
+// A question or "run/show/read" request without any of these verbs never needs a file write.
 const WRITE_REQUEST_RE = /\b(create|write|add|append|insert|update|change|modify|fix|rename|refactor|edit|make|generate|save|put|replace|delete|remove|set|implement|build|bump|convert|move|copy|format|clean|improve|extend|translate|document|comment|correct|patch|apply|undo|revert|restore|reset|overwrite|rewrite|init|initialize|setup|scaffold|configure|install|prepend|swap|sort|split|merge|rename)\b/i;
 
 const READ_ONLY_START_RE = /^\s*(what|how many|how much|why|does|do|is|are|which|who|where|when|show|list|tell|explain|summari[sz]e|read|run|count|describe|view|find|search)\b/i;
@@ -1962,8 +1954,7 @@ function closeDocstrings(from, to) {
    return to.replace(/^([ \t]*"""[^"\n]*[^"\n\s])"[ \t]*$/m, '$1"""');
 }
 
-// An insertion (new text starts with old text) that repeats the lines already following old text
-// would duplicate them, such as a docstring edit that also repeats the function body.
+// Drops lines an insertion repeats from right after its anchor, which would duplicate them.
 function dropRepeatedTail(file, from, to) {
    if (typeof file !== 'string' || typeof from !== 'string' || !from.trim() || !to.startsWith(from)) return to;
    const at = file.indexOf(from);
@@ -2015,7 +2006,6 @@ function trimNumberedTail(text) {
    return /^\s*\d+\t/.test(text) ? text.replace(/\n\s*\d+\t\s*$/, '') : text;
 }
 
-// Keeps only the first tool call and repairs its arguments.
 function finalizeToolCalls(result, toolContext) {
    if (!result || !Array.isArray(result.toolCalls) || result.toolCalls.length === 0) return result;
    const defs = toolContext && Array.isArray(toolContext.tools) ? toolContext.tools : [];
@@ -2063,7 +2053,7 @@ function rateLimitHeaders(response) {
    return { 'Retry-After': value && /^\d{1,5}$/.test(value.trim()) ? value.trim() : DEFAULT_RETRY_AFTER };
 }
 
-// Preflight echoes the requested headers; browser SDKs send x-stainless-* and anthropic-dangerous-direct-browser-access.
+// Preflight echoes the requested headers so browser SDKs pass.
 function corsHeaders(requestedHeaders = '') {
    const requested = String(requestedHeaders || '').trim();
    return {
@@ -2112,7 +2102,6 @@ function checkAuth(req, env, style = 'openai') {
    });
 }
 
-// Reads the body up to DEFAULT_MAX_BODY_BYTES.
 async function readBodyText(req) {
    const declared = Number(req.headers.get('content-length'));
    if (Number.isFinite(declared) && declared > DEFAULT_MAX_BODY_BYTES) return { tooLarge: true };
@@ -2152,7 +2141,6 @@ function parseJimmyResponse(raw) {
       try {
          stats = JSON.parse(alt[1]);
       } catch (e) {
-         // Ignore parse errors.
       }
 
       return {
@@ -2165,7 +2153,6 @@ function parseJimmyResponse(raw) {
    try {
       stats = JSON.parse(raw.slice(statsStart + STATS_START.length, statsEnd));
    } catch (e) {
-      // Ignore parse errors.
    }
 
    return {
@@ -2278,8 +2265,7 @@ const CHAT_HEADERS = {
    'User-Agent': 'Mozilla/5.0 (Linux; Android 13; SM-G981B) AppleWebKit/537.36'
 };
 
-// Upstream allows ~20 requests per sliding 60s per IP and counts rejected ones,
-// so calls are paced below that: a burst of 3, then one every 4s, in FIFO order.
+// Upstream allows ~20 requests per 60s per IP, so calls are paced: burst of 3, then one every 4s.
 const GATE_INTERVAL_MS = 4000;
 const GATE_BURST = 3;
 const GATE_MAX_WAIT_MS = 15000;
@@ -2728,7 +2714,6 @@ async function pumpJimmyTextStream(upstreamResponse, onText) {
          try {
             stats = JSON.parse(buffer.slice(STATS_START.length, statsEnd));
          } catch (e) {
-            // Ignore parse errors.
          }
 
          buffer = buffer.slice(statsEnd + STATS_END.length);
@@ -3053,7 +3038,6 @@ async function handleOpenAIChatCompletions(req, env) {
       const parsedTopK = Number.parseInt(String(topKValue), 10);
       if (!Number.isFinite(parsedTopK) || parsedTopK < 1) return fail(400, 'top_k/topK must be a positive integer');
 
-      // Resolve tool names from tool_call_id before messages get modified
       if (toolsProvided && Array.isArray(body.messages)) {
          for (let i = 0; i < body.messages.length; i++) {
             const msg = body.messages[i];
@@ -3104,7 +3088,6 @@ async function handleOpenAIChatCompletions(req, env) {
             else if (typeof msg.content.content === 'string') content = msg.content.content;
          }
 
-         // Convert assistant tool_calls back to text format for the model
          if (role === 'assistant' && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
             let tcJson;
             try {
@@ -3121,10 +3104,8 @@ async function handleOpenAIChatCompletions(req, env) {
             content = content ? `${content}\n${tcText}` : tcText;
          }
 
-         // Convert tool role messages to user messages with result context
          if (role === 'tool') {
             const toolName = getQwenNameForTool(msg.name || msg.tool_call_id || 'unknown', toolContext);
-            // Ensure non-string content (JSON objects) gets serialized
             const toolContent = content || (msg.content && typeof msg.content === 'object' ? JSON.stringify(msg.content) : '');
             chatMessages.push({ role: 'user', content: `Tool "${toolName}" returned:\n${trimNumberedTail(toolContent) || '(empty)'}` });
             continue;
@@ -3146,7 +3127,6 @@ async function handleOpenAIChatCompletions(req, env) {
       // Upstream is stateless, so the full tool definitions go out on every turn.
       const toolSystemPrompt = toolsOn ? buildToolSystemPrompt(toolContext) : '';
 
-      // Build tool_choice hint
       let toolChoiceHint = '';
       if (toolsProvided && (toolsOn || rawToolChoice === 'none')) {
          const tc = body.tool_choice;
@@ -3312,7 +3292,6 @@ async function handleAnthropicMessages(req, env) {
          // Upstream is stateless, so the full tool definitions go out on every turn.
          const toolPrompt = toolChoiceNone ? '' : buildToolSystemPrompt(toolContext);
 
-         // Handle tool_choice
          let toolChoiceHint = '';
          const tc = rawToolChoice;
          if (toolChoiceNone) {
@@ -3367,7 +3346,6 @@ async function handleAnthropicMessages(req, env) {
                         .map(b => b.text)
                         .join('\n');
                   }
-                  // Resolve actual tool name from tool_use_id
                   let toolName = block.tool_use_id || 'unknown';
                   if (block.tool_use_id) {
                      for (const prevMsg of body.messages) {
@@ -3506,8 +3484,7 @@ function parseWriteFileCommand(cmd) {
    return { path: match[1].replace(/'\\''/g, "'"), content: match[3] };
 }
 
-// Flattens function tools, including those grouped in a namespace tool.
-// A namespaced tool keeps its bare name unless another tool already uses it.
+// Flattens namespace tools; a namespaced tool keeps its bare name unless that name is taken.
 function responsesToolList(tools) {
    const list = [];
    for (const t of Array.isArray(tools) ? tools : []) {
@@ -3580,7 +3557,6 @@ function responsesToChatBody(body) {
       }
    }
 
-   // Only function tools are kept; namespace tools are flattened.
    const tools = toolList.map(({ modelName, tool }) => ({ type: 'function', function: { name: modelName, description: tool.description || '', parameters: tool.parameters || { type: 'object', properties: {} } } }));
 
    const names = new Set(tools.map(t => t.function.name));
@@ -3911,9 +3887,7 @@ async function handleHealthRequest() {
    }
 }
 
-// Clients size their history from these limits; the proxy itself fits every request into CONTEXT_TOKENS.
-// Well above any client's system prompt + tools + output, so clients (opencode) never compact on the first turn,
-// yet small enough that long histories stay within the Worker's CPU and body limits.
+// Advertised limit: large enough that clients never compact on turn one; the proxy still fits CONTEXT_TOKENS.
 const ADVERTISED_CONTEXT_TOKENS = 32768;
 const ADVERTISED_OUTPUT_TOKENS = 4096;
 const MODEL_CREATED = 1690000000;
