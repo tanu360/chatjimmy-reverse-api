@@ -3292,48 +3292,64 @@ async function handleHealthRequest() {
    }
 }
 
-async function handleModelsRequest() {
+// Clients size their history from these limits; the proxy itself fits every request into CONTEXT_TOKENS.
+// A large advertised window stops clients (opencode) from compacting the chat before the proxy can.
+const ADVERTISED_CONTEXT_TOKENS = 131072;
+const ADVERTISED_OUTPUT_TOKENS = 4096;
+const MODEL_CREATED = 1690000000;
+
+function describeModel(id, ownedBy = 'chatjimmy') {
+   const name = id === DEFAULT_MODEL ? 'Llama 3.1 8B (ChatJimmy)' : id;
+   return {
+      id,
+      object: 'model',
+      type: 'model',
+      created: MODEL_CREATED,
+      created_at: new Date(MODEL_CREATED * 1000).toISOString(),
+      owned_by: ownedBy,
+      name,
+      display_name: name,
+      description: `Upstream context is ${CONTEXT_TOKENS} tokens. Longer requests are compacted by the proxy: system prompt, tools and newest messages are kept, older turns are summarized.`,
+      context_length: ADVERTISED_CONTEXT_TOKENS,
+      context_window: ADVERTISED_CONTEXT_TOKENS,
+      max_input_tokens: ADVERTISED_CONTEXT_TOKENS,
+      max_output_tokens: ADVERTISED_OUTPUT_TOKENS,
+      max_tokens: ADVERTISED_OUTPUT_TOKENS,
+      inputTokenLimit: ADVERTISED_CONTEXT_TOKENS,
+      outputTokenLimit: ADVERTISED_OUTPUT_TOKENS,
+      upstream_context_tokens: CONTEXT_TOKENS,
+      architecture: { modality: 'text->text', input_modalities: ['text'], output_modalities: ['text'], tokenizer: 'Llama3' },
+      top_provider: { context_length: ADVERTISED_CONTEXT_TOKENS, max_completion_tokens: ADVERTISED_OUTPUT_TOKENS, is_moderated: false },
+      pricing: { prompt: '0', completion: '0', request: '0', image: '0' },
+      supported_parameters: ['tools', 'tool_choice', 'max_tokens', 'temperature', 'top_p', 'top_k', 'stop', 'stream'],
+      capabilities: { streaming: true, tool_calling: true, function_calling: true, vision: false, reasoning: false, json_mode: false }
+   };
+}
+
+async function listModels() {
    try {
-      const response = await fetchUpstream(MODELS_URL, {
-         method: 'GET',
-         headers: { 'Accept': 'application/json' }
-      });
-
-      if (!response.ok) {
-         const raw = await response.text().catch(() => '');
-         return json(response.status === 408 ? 504 : 502, {
-            error: {
-               message: raw || `Upstream returned ${response.status}`,
-               type: 'api_error',
-               code: 'upstream_status_error'
-            }
-         });
-      }
-
-      const upstreamPayload = await response.json();
-      const data = Array.isArray(upstreamPayload?.data) ? upstreamPayload.data.slice() : [];
-      if (!data.find(item => item?.id === DEFAULT_MODEL)) {
-         data.unshift({
-            id: DEFAULT_MODEL,
-            object: 'model',
-            created: Math.floor(Date.now() / 1000),
-            owned_by: 'chatjimmy'
-         });
-      }
-
-      return json(200, {
-         object: upstreamPayload?.object || 'list',
-         data
-      });
-   } catch (error) {
-      return json(502, {
-         error: {
-            message: error.message || 'Failed to fetch models',
-            type: 'api_error',
-            code: error?.name === 'AbortError' ? 'upstream_timeout' : 'upstream_error'
-         }
-      });
+      const response = await fetchUpstream(MODELS_URL, { method: 'GET', headers: { 'Accept': 'application/json' } });
+      const payload = response.ok ? await response.json() : null;
+      const models = (Array.isArray(payload?.data) ? payload.data : [])
+         .filter(item => typeof item?.id === 'string' && item.id)
+         .map(item => describeModel(item.id, item.owned_by || 'chatjimmy'));
+      if (!models.some(model => model.id === DEFAULT_MODEL)) models.unshift(describeModel(DEFAULT_MODEL));
+      return models;
+   } catch (e) {
+      return [describeModel(DEFAULT_MODEL)];
    }
+}
+
+// One body that OpenAI, OpenRouter-style and Anthropic model-list clients all accept.
+async function handleModelsRequest() {
+   const data = await listModels();
+   return json(200, { object: 'list', data, has_more: false, first_id: data[0]?.id || null, last_id: data[data.length - 1]?.id || null });
+}
+
+async function handleModelRequest(id) {
+   const model = (await listModels()).find(item => item.id === id || item.id.toLowerCase() === id.toLowerCase());
+   if (model) return json(200, model);
+   return json(404, { error: { message: `The model '${id}' does not exist`, type: 'invalid_request_error', code: 'model_not_found' } });
 }
 
 async function handleChatJimmyRoute(req, env) {
@@ -3358,6 +3374,11 @@ async function handleChatJimmyRoute(req, env) {
 
    if ((path === '/v1/models' || path === '/models' || path === '/api/models') && req.method === 'GET') {
       return handleModelsRequest();
+   }
+
+   const modelPath = path.match(/^\/(?:v1\/|api\/)?models\/(.+)$/);
+   if (modelPath && req.method === 'GET') {
+      return handleModelRequest(decodeURIComponent(modelPath[1]));
    }
 
    if ((path === '/v1/chat/completions' || path === '/chat/completions' || path === '/api/chat/completions') && req.method === 'POST') {

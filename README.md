@@ -59,7 +59,8 @@ This project is **unofficial** and not affiliated with chatjimmy.ai.
 | ------ | ---------------------- | ----------------------------- |
 | `GET`  | `/api`                 | Health check + endpoint list  |
 | `GET`  | `/health`              | Upstream health status        |
-| `GET`  | `/v1/models`           | Available models              |
+| `GET`  | `/v1/models`           | Available models + limits     |
+| `GET`  | `/v1/models/{id}`      | One model                     |
 | `POST` | `/v1/chat/completions` | OpenAI-compatible chat        |
 | `POST` | `/v1/messages`         | Anthropic-compatible messages |
 | `POST` | `/v1/responses`        | OpenAI Responses API (Codex)  |
@@ -153,7 +154,7 @@ Add a provider to `~/.config/opencode/opencode.json`:
       "name": "Jimmy",
       "options": { "baseURL": "https://your-worker.example.com/v1", "apiKey": "YOUR_API_KEY" },
       "models": {
-        "llama3.1-8B": { "name": "llama3.1-8B (Jimmy)", "tool_call": true, "limit": { "context": 128000, "output": 1280 } }
+        "llama3.1-8B": { "name": "llama3.1-8B (Jimmy)", "tool_call": true, "limit": { "context": 131072, "output": 4096 } }
       }
     }
   },
@@ -162,6 +163,21 @@ Add a provider to `~/.config/opencode/opencode.json`:
 ```
 
 Keep `limit.context` large. The proxy fits every request into the 6,144-token upstream context itself. With a small limit, opencode compacts the conversation before the first reply, and your message is lost in that summary.
+
+### Client settings
+
+`/v1/models` reports the limits below in the fields OpenAI, OpenRouter, Anthropic and Gemini clients read (`context_length`, `max_input_tokens`, `inputTokenLimit`, `top_provider.max_completion_tokens`, ...). Apps that cannot read them need them set by hand:
+
+| Setting                    | Value         | Why                                                                         |
+| -------------------------- | ------------- | --------------------------------------------------------------------------- |
+| Base URL                   | `https://your-worker.example.com/v1` | OpenAI-compatible apps (Cherry Studio, opencode, Continue, ...) |
+| Model                      | `llama3.1-8B` | Any name works; upstream serves only this model                             |
+| Context window             | `131072`      | The proxy compacts to 6,144 tokens; a small value makes clients compact first |
+| Max output tokens          | `1280`–`4096` | Output shares the 6,144-token context, so long prompts get shorter replies  |
+| Context messages (chat apps) | `10`–`20`   | Older turns get summarized anyway                                           |
+| Vision / reasoning         | off           | Text only                                                                   |
+
+Agents that call tools (Claude Code, Codex, opencode) work through the emulated tool calling. An 8B model with 6K context handles short, concrete tasks; long multi-file work is unreliable.
 
 ---
 
