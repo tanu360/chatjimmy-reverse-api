@@ -1,5 +1,7 @@
 const DEFAULT_MODEL = 'llama3.1-8B';
 const DEFAULT_TOP_K = 8;
+// Greedy sampling right after a tool result: at top_k 8 the model often invents a new question or call there.
+const DEFAULT_TOOL_TOP_K = 1;
 const DEFAULT_TIMEOUT_MS = 30000;
 const DEFAULT_MAX_BODY_BYTES = 1000000; // bodies are compacted to the 6144-token context anyway
 const BASE_URL = 'https://chatjimmy.ai';
@@ -1456,10 +1458,14 @@ function knownFiles(messages, cwd) {
          files.clear();
          continue;
       }
-      if (message.is_error || /^\s*(<tool_use_error>|error\b)/i.test(result)) continue;
+      // opencode reports failures as {"error":{"type":"tool.execution",...}}.
+      if (message.is_error || /^\s*(<tool_use_error>|error\b|\{\s*"error"\s*:)/i.test(result)) continue;
       if (readField && pathArg(args, readField)) {
-         const partial = args.limit && args.limit < READ_LINE_LIMIT;
-         set(pathArg(args, readField), partial ? undefined : numberedToText(result));
+         // A read is partial only when it starts past line 1 or returned as many lines as its limit allowed.
+         const text = numberedToText(result);
+         const lineCount = typeof text === 'string' ? text.split('\n').length : 0;
+         const partial = (Number(args.offset) > 1) || (args.limit && args.limit < READ_LINE_LIMIT && lineCount >= args.limit);
+         set(pathArg(args, readField), partial ? undefined : text);
       } else if (FILE_WRITE_TOOLS[call.name]) {
          const [pathField, contentField] = FILE_WRITE_TOOLS[call.name];
          set(pathArg(args, pathField), typeof args[contentField] === 'string' ? args[contentField] : undefined);
@@ -1512,12 +1518,13 @@ function unescapeMixedText(value, plainText) {
    return value.replace(LITERAL_OR_ESCAPED_NEWLINE_RE, match => match === '\\n' ? '\n' : match);
 }
 
-function unescapeFlatText(value, plainText = false) {
+// minCount 1 is used when the file being edited has no literal \n, so even one is a mistake.
+function unescapeFlatText(value, plainText = false, minCount = 2) {
    if (typeof value !== 'string') return value;
    if (value.includes('\n')) return unescapeMixedText(value, plainText);
    // Other backslashes (C:\new\data) mean the text really contains backslashes.
    if (plainText && /\\(?!n)/.test(value)) plainText = false;
-   if ((value.match(/\\n/g) || []).length < (plainText ? 1 : 2)) return value;
+   if ((value.match(/\\n/g) || []).length < (plainText ? 1 : minCount)) return value;
    const outside = value
       .replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`/g, '')
       .replace(/(^|[=(,:!&|?;{}\s])\/(?:\\.|[^/\\\n])+\/[gimsuy]*/g, '$1');
@@ -1607,13 +1614,43 @@ function baseName(path) {
 }
 
 // Turns append attempts (empty old_string, or a Write dropping every old line) into real appends.
+// A long absolute path copied with a folder dropped (the cwd's own folder still in it) is mapped back into the cwd.
+function fixPathToCwd(path, cwd) {
+   if (typeof path !== 'string' || !path.startsWith('/') || typeof cwd !== 'string' || !cwd.startsWith('/')) return path;
+   const root = cwd.replace(/\/+$/, '');
+   if (path === root || path.startsWith(root + '/')) return path;
+   const want = root.split('/').filter(Boolean);
+   const parts = path.split('/').filter(Boolean);
+   const at = parts.lastIndexOf(want[want.length - 1]);
+   if (want.length < 3 || at < 1 || at === parts.length - 1) return path;
+   // Every folder before it must appear in the cwd, in order, with at most two missing.
+   let j = 0;
+   for (const part of parts.slice(0, at)) {
+      while (j < want.length - 1 && want[j] !== part) j++;
+      if (j === want.length - 1) return path;
+      j++;
+   }
+   if (at < want.length - 3) return path;
+   return root + '/' + parts.slice(at + 1).join('/');
+}
+
 function repairFileArgs(name, args, history) {
    if (!args || typeof args !== 'object') return args;
    let out = args;
    const edit = FILE_EDIT_TOOLS[name];
    const writeFields = FILE_WRITE_TOOLS[name];
+   const pathField = edit ? edit.path : writeFields ? writeFields[0] : FILE_READ_TOOLS[name];
+   if (pathField && history?.cwd) {
+      const field = typeof out[pathField] === 'string' ? pathField : typeof out.filePath === 'string' ? 'filePath' : null;
+      if (field) {
+         const fixed = fixPathToCwd(out[field], history.cwd);
+         if (fixed !== out[field]) out = { ...out, [field]: fixed };
+      }
+   }
    const plainText = PLAIN_TEXT_FILE_RE.test(String(pathArg(out, edit ? edit.path : writeFields?.[0]) || ''));
-   if (edit && typeof out[edit.to] === 'string') out = { ...out, [edit.to]: unescapeFlatText(out[edit.to], plainText) };
+   const known = edit && history ? lookupFile(history, pathArg(out, edit.path)) : undefined;
+   const minCount = typeof known === 'string' && !known.includes('\\n') && typeof out[edit.from] === 'string' && !out[edit.from].includes('\\n') ? 1 : 2;
+   if (edit && typeof out[edit.to] === 'string') out = { ...out, [edit.to]: unescapeFlatText(out[edit.to], plainText, minCount) };
    if (writeFields && typeof out[writeFields[1]] === 'string') out = { ...out, [writeFields[1]]: unescapeFlatText(out[writeFields[1]], plainText) };
    if (!history) return out;
 
@@ -2744,7 +2781,7 @@ async function handleOpenAIChatCompletions(req, env) {
       if (body.top_p !== undefined && (typeof body.top_p !== 'number' || body.top_p < 0 || body.top_p > 1)) return fail(400, 'top_p must be a number between 0 and 1');
       if (body.max_tokens !== undefined && (typeof body.max_tokens !== 'number' || body.max_tokens < 1)) return fail(400, 'max_tokens must be a positive integer');
 
-      const topKValue = body.top_k ?? body.topK ?? chatOptions.topK ?? DEFAULT_TOP_K;
+      const topKValue = body.top_k ?? body.topK ?? chatOptions.topK ?? (toolsOn && latestMessageRole(rawToolMessages) === 'tool' ? DEFAULT_TOOL_TOP_K : DEFAULT_TOP_K);
       const parsedTopK = Number.parseInt(String(topKValue), 10);
       if (!Number.isFinite(parsedTopK) || parsedTopK < 1) return fail(400, 'top_k/topK must be a positive integer');
 
@@ -3092,14 +3129,15 @@ async function handleAnthropicMessages(req, env) {
          return json(invalid.status, invalid.body);
       }
 
-      const topK = Number.parseInt(String(body.top_k ?? DEFAULT_TOP_K), 10);
+      const defaultTopK = toolsOn && latestMessageRole(rawToolMessages) === 'tool' ? DEFAULT_TOOL_TOP_K : DEFAULT_TOP_K;
+      const topK = Number.parseInt(String(body.top_k ?? defaultTopK), 10);
       const selectedModel = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : DEFAULT_MODEL;
       const jimmyRequest = {
          messages,
          chatOptions: {
             selectedModel,
             systemPrompt,
-            topK: Number.isFinite(topK) && topK > 0 ? topK : DEFAULT_TOP_K
+            topK: Number.isFinite(topK) && topK > 0 ? topK : defaultTopK
          },
          attachment: null
       };
