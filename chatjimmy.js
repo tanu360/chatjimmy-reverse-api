@@ -702,7 +702,11 @@ function detectRepeatedToolCallIssue(toolCalls, recentToolHistory, toolContext) 
    };
 }
 
+// The model sometimes writes a tool result itself in the format results are shown to it.
+const FABRICATED_RESULT_RE = /^\s*Tool "([^"]+)" (?:returned|error):/m;
+
 function detectToolOutputIssue(content, parsed, recentToolHistory = null, toolContext = null) {
+   if (parsed.argError) return parsed.argError;
    const repeated = detectRepeatedToolCallIssue(parsed.toolCalls, recentToolHistory, toolContext);
    if (repeated) return repeated;
    if (parsed.toolCalls.length > 0) return null;
@@ -710,6 +714,8 @@ function detectToolOutputIssue(content, parsed, recentToolHistory = null, toolCo
    if (incomplete) return incomplete;
    const refusal = String(content || '').match(TOOL_REFUSAL_RE);
    if (refusal) return { reason: 'blocked_tool_name', toolName: refusal[1] };
+   const fabricated = String(content || '').match(FABRICATED_RESULT_RE);
+   if (fabricated) return { reason: 'fabricated_tool_result', toolName: fabricated[1] };
    if (parsed.invalidToolCalls.length > 0) return parsed.invalidToolCalls[0];
    if (parsed.sawToolSyntax) return { reason: 'malformed_tool_call' };
    return null;
@@ -727,6 +733,38 @@ function buildToolCorrectionPrompt(issue, toolContext) {
          issue.resultPreview ? `Recent tool result:\n${issue.resultPreview}` : '',
          'Use the existing tool result to answer the user in plain text.',
          `Do not output ${TOOL_CALLS_START} or any other tool-call marker unless a different tool or different arguments are genuinely required.`
+      ].filter(Boolean).join('\n');
+   }
+   if (reason === 'fabricated_tool_result') {
+      return [
+         '# Tool Result Correction',
+         `You wrote a "${issue.toolName}" tool result yourself. Tool results come only from the system after you call a tool; never write them.`,
+         'If you need that information, output ONLY the tool call in this format:',
+         `${TOOL_CALLS_START}`,
+         '[{"name":"tool_name","arguments":{"param":"value"}}]',
+         `${TOOL_CALLS_END}`,
+         'Otherwise answer in plain text using only results you were actually given.'
+      ].join('\n');
+   }
+   if (reason === 'edit_already_applied') {
+      return [
+         '# Repeated Edit Correction',
+         `${issue.file} already contains this text, so that edit is already done: ${clipMiddle(issue.text, 200)}`,
+         'Do NOT apply it again. Continue with the next step of the user\'s request, or answer in plain text if it is complete.'
+      ].join('\n');
+   }
+   if (reason === 'invalid_arguments') {
+      const tool = toolContext?.tools?.find(t => t.originalName === issue.toolName);
+      const params = tool?.parameters ? JSON.stringify(compactSchema(cleanSchema(visibleParameters(tool.originalName, tool.parameters)))) : '';
+      return [
+         '# Tool Argument Correction',
+         `Your "${getQwenNameForTool(issue.toolName, toolContext)}" call had invalid arguments: ${issue.error}.`,
+         params ? `Its parameters schema: ${params}` : '',
+         'If the user\'s request really needs this tool, output ONLY the corrected call in this format:',
+         `${TOOL_CALLS_START}`,
+         '[{"name":"tool_name","arguments":{"param":"value"}}]',
+         `${TOOL_CALLS_END}`,
+         'If no tool is needed (for example a greeting or a question you can answer), reply in plain text instead.'
       ].filter(Boolean).join('\n');
    }
    if (reason === 'incomplete_tool_call') {
@@ -779,6 +817,16 @@ function buildToolResultFromJimmyRaw(raw, toolContext, recentToolHistory = null)
       ...toolParsed,
       issue: detectToolOutputIssue(parsed.content, toolParsed, recentToolHistory, toolContext)
    };
+}
+
+// A call that is still invalid after the retry is dropped; the client would only bounce it back.
+function dropInvalidToolCall(toolResult) {
+   const issue = toolResult.issue;
+   if (issue?.reason !== 'invalid_arguments' && issue?.reason !== 'edit_already_applied') return toolResult;
+   const fallback = issue.reason === 'edit_already_applied'
+      ? `${issue.file} already has that change, so no edit is needed.`
+      : `I could not form a valid ${issue.toolName} call (${issue.error}). Please rephrase the request.`;
+   return { ...toolResult, toolCalls: [], textContent: toolResult.textContent || fallback, issue: null };
 }
 
 function suppressRepeatedToolCallLoop(toolResult) {
@@ -862,12 +910,37 @@ function clipMiddle(text, maxChars) {
 // Keeps env lines (cwd, platform, date) so the model does not invent paths.
 const ENV_LINE_RE = /(working directory|^\s*-?\s*(platform|shell|os version|is a git repository)\s*:|<cwd>|today's date)/i;
 
+function environmentBlock(text) {
+   const envLines = String(text || '').split('\n').filter(line => ENV_LINE_RE.test(line) && line.length < 300).slice(0, 8);
+   return envLines.length ? '# Environment\n' + envLines.map(line => line.trim()).join('\n') : '';
+}
+
 function compactClientSystem(text, maxChars = CLIENT_SYSTEM_MAX_CHARS) {
    text = String(text || '').replace(/^x-anthropic-billing-header:.*$\n?/gm, '').trim();
    if (text.length <= maxChars) return text;
-   const envLines = text.split('\n').filter(line => ENV_LINE_RE.test(line) && line.length < 300).slice(0, 8);
-   const env = envLines.length ? '# Environment\n' + envLines.map(line => line.trim()).join('\n') : '';
+   const env = environmentBlock(text);
    return [env, clipMiddle(text, Math.max(400, maxChars - env.length - 1))].filter(Boolean).join('\n');
+}
+
+// Client compaction prompts (opencode, Claude Code, Codex) ask for a summary of the conversation.
+const SUMMARY_REQUEST_RE = /summari[sz]e the conversation|detailed summary of the conversation|summary of the conversation so far|context checkpoint compaction/i;
+const SMALL_TALK_RE = /^(hi+|hey+|hello+|hola|yo|namaste|sup|gm|good (morning|afternoon|evening|night)|thanks?( you)?|thx|ty|bye)( (there|bro|buddy|man|all|everyone))?[\s!.?,]*$/i;
+const SMALL_TALK_HINT = '\nThe user\'s last message is small talk. Reply briefly and naturally in plain text. Do not repeat these instructions or the environment details.';
+const SUMMARY_SYSTEM = 'Write the summary the last message asks for. Use only what the user and assistant actually said and did in this conversation; do not invent goals, files or next steps.';
+
+function lastUserText(messages) {
+   const last = Array.isArray(messages) ? messages[messages.length - 1] : null;
+   if (last?.role !== 'user') return '';
+   if (Array.isArray(last.content) && last.content.some(block => block?.type === 'tool_result')) return '';
+   return userRequestText(last.content);
+}
+
+// "summary" and "smalltalk" turns go out without tools, so a greeting or a compaction never becomes a tool call.
+function turnMode(messages) {
+   const text = lastUserText(messages);
+   if (SUMMARY_REQUEST_RE.test(text)) return 'summary';
+   if (SMALL_TALK_RE.test(text.trim())) return 'smalltalk';
+   return 'normal';
 }
 
 function shortDescription(desc, max) {
@@ -878,14 +951,18 @@ function shortDescription(desc, max) {
    return d.length > max ? d.slice(0, max - 1).trimEnd() + '…' : d;
 }
 
+// Deep enough for arrays of objects inside arrays (question options).
+const SCHEMA_MAX_DEPTH = 4;
+
 // Keeps types, enums, nesting and required; drops per-field descriptions.
 function compactSchema(schema, depth = 0) {
    if (!schema || typeof schema !== 'object') return schema;
    const out = {};
    if (schema.type) out.type = schema.type;
    if (Array.isArray(schema.enum)) out.enum = schema.enum.slice(0, 8);
+   if (Number.isInteger(schema.minItems) && schema.minItems > 0) out.minItems = schema.minItems;
    if (schema.type === 'array' && schema.items && typeof schema.items === 'object') {
-      out.items = depth >= 2 ? { type: schema.items.type || 'object' } : compactSchema(schema.items, depth + 1);
+      out.items = depth >= SCHEMA_MAX_DEPTH ? { type: schema.items.type || 'object' } : compactSchema(schema.items, depth + 1);
    }
    for (const key of ['anyOf', 'oneOf']) {
       if (Array.isArray(schema[key]) && !out.type) {
@@ -897,7 +974,7 @@ function compactSchema(schema, depth = 0) {
    if (schema.properties && typeof schema.properties === 'object') {
       const props = {};
       for (const [name, value] of Object.entries(schema.properties)) {
-         props[name] = depth >= 2 ? { type: (value && value.type) || 'any' } : compactSchema(value, depth + 1);
+         props[name] = depth >= SCHEMA_MAX_DEPTH ? { type: (value && value.type) || 'any' } : compactSchema(value, depth + 1);
       }
       out.properties = props;
    }
@@ -1093,25 +1170,90 @@ function coerceToolArgs(args, schema) {
          else if (types.includes('string') && v && typeof v === 'object') v = JSON.stringify(v);
          else if (Number.isFinite(num) && (types.includes('number') || (types.includes('integer') && Number.isInteger(num)))) v = num;
          else if (types.includes('boolean') && (v === 'true' || v === 'false')) v = v === 'true';
+         else if (typeof v === 'string' && (types.includes('array') || types.includes('object'))) {
+            const parsed = safeJsonParse(v);
+            if (parsed.ok && types.some(type => matchesSchemaType(parsed.value, type))) v = parsed.value;
+         }
       }
-      // Optional empty values and numeric 0 (limit: 0) are dropped so client defaults apply.
+      if (types.includes('array') && Array.isArray(v) && prop.items) v = v.map(item => coerceItem(item, prop.items));
+      else if (types.includes('object') && matchesSchemaType(v, 'object') && prop.properties) v = coerceToolArgs(v, prop);
+      // Optional empty, mistyped and numeric 0 (limit: 0) values are dropped so client defaults apply.
       if (!isRequired && (v === '' || v === null || v === undefined || v === 0)) continue;
+      if (!isRequired && types.length && !types.some(type => matchesSchemaType(v, type))) continue;
       if (Array.isArray(prop.enum) && prop.enum.length && !prop.enum.includes(v) && !isRequired) continue;
       out[key] = v;
    }
    return out;
 }
 
+// A bare string where an object is expected fills that object's required string fields.
+function coerceItem(item, schema) {
+   if (!schema || typeof schema !== 'object' || !schemaTypes(schema).includes('object')) return item;
+   if (typeof item === 'string' && schema.properties) {
+      const keys = (schema.required || []).filter(key => schemaTypes(schema.properties[key]).includes('string'));
+      if (keys.length) return Object.fromEntries(keys.map(key => [key, item]));
+   }
+   return matchesSchemaType(item, 'object') && schema.properties ? coerceToolArgs(item, schema) : item;
+}
+
+// First schema violation in a value, or '' when it is valid.
+function schemaError(value, schema, path = 'arguments') {
+   if (!schema || typeof schema !== 'object') return '';
+   const types = schemaTypes(schema);
+   if (types.length && !types.some(type => matchesSchemaType(value, type))) return `${path} must be ${types.join(' or ')}`;
+   if (Array.isArray(value)) {
+      if (Number.isInteger(schema.minItems) && value.length < schema.minItems) return `${path} needs at least ${schema.minItems} item(s)`;
+      for (let i = 0; schema.items && i < value.length; i++) {
+         const error = schemaError(value[i], schema.items, `${path}[${i}]`);
+         if (error) return error;
+      }
+   } else if (matchesSchemaType(value, 'object') && schema.properties) {
+      for (const key of schema.required || []) {
+         if (value[key] === undefined || value[key] === null) return `${path}.${key} is required`;
+      }
+      for (const [key, v] of Object.entries(value)) {
+         const error = schema.properties[key] ? schemaError(v, schema.properties[key], `${path}.${key}`) : '';
+         if (error) return error;
+      }
+   }
+   return '';
+}
+
+// Question tools need a short header; the model often leaves it out or makes it too long.
+const QUESTION_HEADER_MAX = { question: 30, AskUserQuestion: 12 };
+
+function repairQuestionArgs(name, args) {
+   const max = QUESTION_HEADER_MAX[name];
+   if (!max || !Array.isArray(args?.questions)) return args;
+   const questions = args.questions.map(q => {
+      if (!q || typeof q !== 'object' || typeof q.question !== 'string') return q;
+      if (typeof q.header === 'string' && q.header.trim() && q.header.length <= max) return q;
+      const source = typeof q.header === 'string' && q.header.trim() ? q.header : q.question;
+      const words = source.replace(/[?.!]+$/, '').split(/\s+/);
+      let header = '';
+      for (const word of words) {
+         if ((header + ' ' + word).trim().length > max) break;
+         header = (header + ' ' + word).trim();
+      }
+      return { ...q, header: header || source.slice(0, max) };
+   });
+   return { ...args, questions };
+}
+
 // Params the model misuses; hidden from the prompt and stripped from calls.
 const HIDDEN_TOOL_PARAMS = {
    exec_command: ['justification', 'prefix_rule', 'sandbox_permissions', 'login', 'tty'],
-   Bash: ['dangerouslyDisableSandbox', 'timeout', 'run_in_background']
+   Bash: ['dangerouslyDisableSandbox', 'timeout', 'run_in_background'],
+   shell: ['timeout', 'background']
 };
 
 // Write/Edit descriptions that steer the model away from overwriting files.
+const WHOLE_FILE_TEXT = 'content is the whole file with real line breaks, one statement per line.';
 const TOOL_DESC_OVERRIDES = {
-   Write: { needs: 'Edit', text: `Creates a new file, or replaces ALL content of an existing file. To add to or change part of an existing file, use ${TOOL_NAME_ALIASES.Edit} instead.` },
-   Edit: { text: 'Replaces old_string (exact text copied from the file) with new_string. To append, use the current last line as old_string and that line plus the new text as new_string.' }
+   Write: { needs: 'Edit', text: `Creates a new file, or replaces ALL content of an existing file; ${WHOLE_FILE_TEXT} To add to or change part of an existing file, use ${TOOL_NAME_ALIASES.Edit} instead.` },
+   Edit: { text: 'Replaces old_string (exact text copied from the file) with new_string. To append, use the current last line as old_string and that line plus the new text as new_string.' },
+   write: { needs: 'edit', text: `Creates a new file, or replaces ALL content of an existing file; ${WHOLE_FILE_TEXT} To add to or change part of an existing file, use ${TOOL_AUTO_PREFIX}edit instead.` },
+   edit: { text: 'Replaces oldString (exact text copied from the file) with newString. To append, use the current last line as oldString and that line plus the new text as newString.' }
 };
 
 function toolDescription(tool, toolContext) {
@@ -1120,7 +1262,12 @@ function toolDescription(tool, toolContext) {
    return shortDescription(tool.description, TOOL_DESC_MAX_CHARS);
 }
 
-const FILE_WRITE_TOOLS = { Write: ['file_path', 'content'], write_file: ['path', 'content'] };
+const FILE_WRITE_TOOLS = { Write: ['file_path', 'content'], write_file: ['path', 'content'], write: ['path', 'content'] };
+const FILE_READ_TOOLS = { Read: 'file_path', read: 'path' };
+const FILE_EDIT_TOOLS = {
+   Edit: { path: 'file_path', from: 'old_string', to: 'new_string', all: 'replace_all' },
+   edit: { path: 'path', from: 'oldString', to: 'newString', all: 'replaceAll' }
+};
 const SHELL_TOOLS = { Bash: 'command', exec_command: 'cmd', shell: 'command' };
 const SHELL_MUTATION_RE = />|\b(sed|mv|rm|cp|tee|git|patch|perl|truncate|touch|dd|install|rsync|unzip|tar)\b|\b(python\d*|node|ruby|bash|sh|zsh)\s+-[ce]\b/;
 const APPEND_INTENT_RE = /\b(add|append|insert)\b/i;
@@ -1160,11 +1307,15 @@ function lookupFile(history, path) {
    return key && history?.files ? history.files.get(key) : undefined;
 }
 
+// Claude Code numbers lines as "     1\t"; opencode as "1: " under a "Read file ..., lines 1-N" header.
 function numberedToText(text) {
-   const body = String(text || '').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').replace(/\n+$/, '');
+   let body = String(text || '').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').replace(/\n+$/, '');
+   let marker = /^\s*\d+\t/;
+   const header = body.match(/^Read file .*, lines 1-\d+\n/);
+   if (header) { body = body.slice(header[0].length); marker = /^\d+: /; }
    const lines = body.split('\n');
-   if (!body || lines.length >= READ_LINE_LIMIT || !lines.every(line => /^\s*\d+\t/.test(line))) return undefined;
-   return lines.map(line => line.replace(/^\s*\d+\t/, '')).join('\n');
+   if (!body || lines.length >= READ_LINE_LIMIT || !lines.every(line => marker.test(line))) return undefined;
+   return lines.map(line => line.replace(marker, '')).join('\n');
 }
 
 // File contents known from history; cleared when a shell command may write files.
@@ -1196,24 +1347,27 @@ function knownFiles(messages, cwd) {
          continue;
       }
       if (message.is_error || /^\s*(<tool_use_error>|error\b)/i.test(result)) continue;
-      if (call.name === 'Read' && args.file_path) {
-         set(args.file_path, args.offset || args.limit ? undefined : numberedToText(result));
+      const readField = FILE_READ_TOOLS[call.name];
+      const edit = FILE_EDIT_TOOLS[call.name];
+      if (readField && args[readField]) {
+         const partial = args.offset || (args.limit && args.limit < READ_LINE_LIMIT);
+         set(args[readField], partial ? undefined : numberedToText(result));
       } else if (FILE_WRITE_TOOLS[call.name]) {
          const [pathField, contentField] = FILE_WRITE_TOOLS[call.name];
          set(args[pathField], typeof args[contentField] === 'string' ? args[contentField] : undefined);
-      } else if (call.name === 'Edit' && args.file_path) {
-         const current = files.get(fileKey(args.file_path, cwd));
-         const from = args.old_string;
-         const to = typeof args.new_string === 'string' ? args.new_string : '';
+      } else if (edit && args[edit.path]) {
+         const current = files.get(fileKey(args[edit.path], cwd));
+         const from = args[edit.from];
+         const to = typeof args[edit.to] === 'string' ? args[edit.to] : '';
          let next;
          if (typeof current === 'string' && typeof from === 'string' && from) {
             const count = current.split(from).length - 1;
-            if (args.replace_all && count > 0) next = current.split(from).join(to);
+            if (args[edit.all] && count > 0) next = current.split(from).join(to);
             else if (count === 1) next = current.replace(from, () => to);
          } else if (from === '' && current === undefined) {
             next = to;
          }
-         set(args.file_path, next);
+         set(args[edit.path], next);
       }
    }
    return files;
@@ -1235,10 +1389,13 @@ function toolHistory(messages, system) {
    return { cwd, files: knownFiles(list, cwd), request: latestUserRequest(list) };
 }
 
+// Plain-text files have no escape syntax, so one literal \n is already a mistake there.
+const PLAIN_TEXT_FILE_RE = /\.(txt|md|markdown|log|csv|rst)$/i;
+
 // Fixes newlines the model escaped twice; escapes inside string literals are real code.
-function unescapeFlatText(value) {
+function unescapeFlatText(value, plainText = false) {
    if (typeof value !== 'string' || value.includes('\n')) return value;
-   if ((value.match(/\\n/g) || []).length < 2) return value;
+   if ((value.match(/\\n/g) || []).length < (plainText ? 1 : 2)) return value;
    const outside = value.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`/g, '');
    if (!/\\n/.test(outside)) return value;
    return value.replace(/\\r\\n|\\n/g, '\n').replace(/\\t/g, '\t').replace(/\\"/g, '"');
@@ -1252,19 +1409,25 @@ function baseName(path) {
 function repairFileArgs(name, args, history) {
    if (!args || typeof args !== 'object') return args;
    let out = args;
-   if (name === 'Edit' && typeof out.new_string === 'string') out = { ...out, new_string: unescapeFlatText(out.new_string) };
+   const edit = FILE_EDIT_TOOLS[name];
    const writeFields = FILE_WRITE_TOOLS[name];
-   if (writeFields && typeof out[writeFields[1]] === 'string') out = { ...out, [writeFields[1]]: unescapeFlatText(out[writeFields[1]]) };
+   const plainText = PLAIN_TEXT_FILE_RE.test(String(out[edit ? edit.path : writeFields?.[0]] || ''));
+   if (edit) {
+      for (const field of [edit.from, edit.to]) {
+         if (typeof out[field] === 'string') out = { ...out, [field]: unescapeFlatText(out[field], plainText) };
+      }
+   }
+   if (writeFields && typeof out[writeFields[1]] === 'string') out = { ...out, [writeFields[1]]: unescapeFlatText(out[writeFields[1]], plainText) };
    if (!history) return out;
 
-   if (name === 'Edit' && out.old_string === '' && typeof out.new_string === 'string' && out.new_string.trim()) {
-      const current = lookupFile(history, out.file_path);
+   if (edit && out[edit.from] === '' && typeof out[edit.to] === 'string' && out[edit.to].trim()) {
+      const current = lookupFile(history, out[edit.path]);
       if (typeof current !== 'string' || !current.trim()) return out;
       const lines = current.replace(/\n+$/, '').split('\n');
       for (let n = 1; n <= lines.length; n++) {
          const anchor = lines.slice(-n).join('\n');
          if (!anchor.trim() || current.split(anchor).length !== 2) continue;
-         return { ...out, old_string: anchor, new_string: anchor + '\n' + out.new_string.replace(/^\n+/, '') };
+         return { ...out, [edit.from]: anchor, [edit.to]: anchor + '\n' + out[edit.to].replace(/^\n+/, '') };
       }
       return out;
    }
@@ -1284,6 +1447,17 @@ function repairFileArgs(name, args, history) {
    return out;
 }
 
+// An edit whose result is already in the file would apply a second time (sub -> subtract -> subtracttract).
+function editAlreadyApplied(name, args, history) {
+   const edit = FILE_EDIT_TOOLS[name];
+   if (!edit || !history || !args) return false;
+   const from = args[edit.from];
+   const to = args[edit.to];
+   if (typeof from !== 'string' || !from || typeof to !== 'string' || to === from || !to.includes(from)) return false;
+   const current = lookupFile(history, args[edit.path]);
+   return typeof current === 'string' && current.includes(to);
+}
+
 function visibleParameters(name, schema) {
    const hidden = HIDDEN_TOOL_PARAMS[name];
    if (!hidden || !schema || typeof schema !== 'object' || !schema.properties) return schema;
@@ -1295,6 +1469,7 @@ function visibleParameters(name, schema) {
 }
 
 function repairKnownToolArgs(name, args) {
+   args = repairQuestionArgs(name, args);
    const hidden = HIDDEN_TOOL_PARAMS[name];
    if (!hidden || !args || typeof args !== 'object') return args;
    const out = { ...args };
@@ -1314,15 +1489,22 @@ function finalizeToolCalls(result, toolContext) {
    const defs = toolContext && Array.isArray(toolContext.tools) ? toolContext.tools : [];
    let textContent = String(result.textContent || '').replace(/<\/?tool_calls>/g, '').trim();
    if (/^\[?\s*\{\s*"name"\s*:/.test(textContent)) textContent = '';
+   let argError = null;
    const calls = result.toolCalls.slice(0, 1).map(call => {
       const def = defs.find(d => d.originalName === call?.name);
-      if (!def || !def.parameters || !('arguments' in call)) return call;
+      if (!def || !def.parameters) return call;
       const isString = typeof call.arguments === 'string';
-      const parsed = isString ? normalizeToolArguments(call.arguments) : call.arguments;
+      const parsed = isString ? normalizeToolArguments(call.arguments) : (call.arguments ?? {});
       const fixed = repairFileArgs(call.name, repairKnownToolArgs(call.name, coerceToolArgs(parsed, def.parameters)), toolContext?.history);
+      const error = schemaError(fixed, visibleParameters(call.name, def.parameters));
+      if (error) argError = { reason: 'invalid_arguments', toolName: call.name, error };
+      else if (editAlreadyApplied(call.name, fixed, toolContext?.history)) {
+         const edit = FILE_EDIT_TOOLS[call.name];
+         argError = { reason: 'edit_already_applied', toolName: call.name, file: fixed[edit.path], text: fixed[edit.to] };
+      }
       return { ...call, arguments: isString ? JSON.stringify(fixed) : fixed };
    });
-   return { ...result, toolCalls: calls, textContent };
+   return { ...result, toolCalls: calls, textContent, argError };
 }
 
 function upstreamErrorStatus(status) {
@@ -1701,7 +1883,7 @@ async function collectToolResultWithRetry(firstResponse, upstreamRequest, sendUp
       toolResult = buildToolResultFromJimmyRaw(raw, toolState.toolContext, toolState.recentToolHistory);
    }
 
-   return suppressRepeatedToolCallLoop(toolResult);
+   return suppressRepeatedToolCallLoop(dropInvalidToolCall(toolResult));
 }
 
 function formatOpenAIToolResponse(toolResult, requestModel) {
@@ -2269,8 +2451,11 @@ async function handleOpenAIChatCompletions(req, env) {
       const rawToolChoice = body.tool_choice;
       toolContext.history = toolHistory(rawToolMessages, '');
       const isFirstToolTurn = !hasPriorToolUse(rawToolMessages, toolContext);
+      const mode = turnMode(rawToolMessages);
+      const autoChoice = rawToolChoice === undefined || rawToolChoice === null || rawToolChoice === 'auto';
+      const toolsOn = toolsProvided && rawToolChoice !== 'none' && !(autoChoice && mode !== 'normal');
       const toolState = {
-         hasTools: toolsProvided && rawToolChoice !== 'none',
+         hasTools: toolsOn,
          toolContext,
          recentToolHistory: buildRecentToolHistory(rawToolMessages, toolContext, rawToolChoice)
       };
@@ -2374,11 +2559,11 @@ async function handleOpenAIChatCompletions(req, env) {
 
       const requestSystemPrompt = typeof chatOptions.systemPrompt === 'string' && chatOptions.systemPrompt.trim() ? chatOptions.systemPrompt.trim() : '';
       // Upstream is stateless, so the full tool definitions go out on every turn.
-      const toolSystemPrompt = toolsProvided && rawToolChoice !== 'none' ? buildToolSystemPrompt(toolContext) : '';
+      const toolSystemPrompt = toolsOn ? buildToolSystemPrompt(toolContext) : '';
 
       // Build tool_choice hint
       let toolChoiceHint = '';
-      if (toolsProvided) {
+      if (toolsProvided && (toolsOn || rawToolChoice === 'none')) {
          const tc = body.tool_choice;
          if (tc === 'none') {
             toolChoiceHint = '\nDo NOT call any tools. Respond in plain text only.';
@@ -2394,8 +2579,11 @@ async function handleOpenAIChatCompletions(req, env) {
          }
       }
 
-      const clientSystemPrompt = compactClientSystem([requestSystemPrompt, ...systemPrompts].filter(Boolean).join('\n'));
-      const systemPrompt = [clientSystemPrompt, toolSystemPrompt, toolChoiceHint].filter(Boolean).join('\n');
+      const clientSystemText = [requestSystemPrompt, ...systemPrompts].filter(Boolean).join('\n');
+      const clientSystemPrompt = mode === 'summary'
+         ? [SUMMARY_SYSTEM, environmentBlock(clientSystemText)].filter(Boolean).join('\n')
+         : compactClientSystem(clientSystemText);
+      const systemPrompt = [clientSystemPrompt, toolSystemPrompt, toolChoiceHint, mode === 'smalltalk' ? SMALL_TALK_HINT : ''].filter(Boolean).join('\n');
       const upstreamRequest = {
          messages: chatMessages,
          chatOptions: {
@@ -2504,8 +2692,11 @@ async function handleAnthropicMessages(req, env) {
       const rawToolMessages = normalizeAnthropicToolMessages(body.messages.filter(m => m && m.role !== 'system'));
       toolContext.history = toolHistory(rawToolMessages, typeof body.system === 'string' ? body.system : getMessageTextContent(body.system));
       const isFirstToolTurn = !hasPriorToolUse(rawToolMessages, toolContext);
+      const mode = turnMode(rawToolMessages);
+      const autoChoice = !rawToolChoice || rawToolChoice.type === 'auto';
+      const toolsOn = toolsProvided && !toolChoiceNone && !(autoChoice && mode !== 'normal');
       const toolState = {
-         hasTools: toolsProvided && !toolChoiceNone,
+         hasTools: toolsOn,
          toolContext,
          recentToolHistory: buildRecentToolHistory(rawToolMessages, toolContext, rawToolChoice)
       };
@@ -2527,9 +2718,11 @@ async function handleAnthropicMessages(req, env) {
          .filter(Boolean)
          .join('\n');
       if (inlineSystem) systemPrompt = [systemPrompt, inlineSystem].filter(Boolean).join('\n');
-      systemPrompt = compactClientSystem(systemPrompt);
+      systemPrompt = mode === 'summary'
+         ? [SUMMARY_SYSTEM, environmentBlock(systemPrompt)].filter(Boolean).join('\n')
+         : compactClientSystem(systemPrompt);
 
-      if (toolsProvided) {
+      if (toolsProvided && (toolsOn || toolChoiceNone)) {
          // Upstream is stateless, so the full tool definitions go out on every turn.
          const toolPrompt = toolChoiceNone ? '' : buildToolSystemPrompt(toolContext);
 
@@ -2555,6 +2748,7 @@ async function handleAnthropicMessages(req, env) {
 
          systemPrompt = [systemPrompt, toolPrompt, toolChoiceHint].filter(Boolean).join('\n');
       }
+      if (mode === 'smalltalk') systemPrompt = [systemPrompt, SMALL_TALK_HINT].filter(Boolean).join('\n');
 
       const messages = [];
       for (const msg of body.messages) {

@@ -141,6 +141,28 @@ const data = await res.json();
 console.log(data.choices[0].message.content);
 ```
 
+### With opencode
+
+Add a provider to `~/.config/opencode/opencode.json`:
+
+```json
+{
+  "provider": {
+    "jimmy": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Jimmy",
+      "options": { "baseURL": "https://your-worker.example.com/v1", "apiKey": "YOUR_API_KEY" },
+      "models": {
+        "llama3.1-8B": { "name": "llama3.1-8B (Jimmy)", "tool_call": true, "limit": { "context": 128000, "output": 1280 } }
+      }
+    }
+  },
+  "model": "jimmy/llama3.1-8B"
+}
+```
+
+Keep `limit.context` large. The proxy fits every request into the 6,144-token upstream context itself. With a small limit, opencode compacts the conversation before the first reply, and your message is lost in that summary.
+
 ---
 
 <a id="examples"></a>
