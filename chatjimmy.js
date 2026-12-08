@@ -231,9 +231,15 @@ function getToolCallSignature(name, args, toolContext) {
    return `${originalName}:${stableToolStringify(normalizeToolArguments(args))}`;
 }
 
+// Trailing user turns that hold only client reminders (Claude Code's <system-reminder>) do not count.
 function latestMessageRole(messages) {
    if (!Array.isArray(messages) || messages.length === 0) return '';
-   return messages[messages.length - 1]?.role || '';
+   for (let i = messages.length - 1; i >= 0; i--) {
+      const msg = messages[i];
+      if (msg?.role === 'user' && i > 0 && !userRequestText(msg.content)) continue;
+      return msg?.role || '';
+   }
+   return '';
 }
 
 function hasPriorToolUse(messages, toolContext = null) {
@@ -835,11 +841,29 @@ function restoreToolNames(text, toolContext) {
    return out;
 }
 
+// Lines the model copies from our hints, and narration of the call it is making.
+const HINT_ECHO_RE = /^[ \t]*(?:The user's (?:current|new) request is:.*|If it is already done, answer the user directly.*|If it needs files, commands or other actions, call the matching tool.*|(?:This|The) task is complete, so I will answer directly\.?)[ \t]*$/gim;
+const CALL_NARRATION_RE = /^[ \t]*This tool call\b.*$/gim;
+
+// Removes prompt text the model echoes back: client reminders, our hints, and results it invents next to a call.
+function cleanModelText(text, hasCalls) {
+   let out = String(text || '');
+   const reminder = out.search(/<system-reminder>/i);
+   if (reminder !== -1) out = out.slice(0, reminder);
+   if (hasCalls) {
+      const fabricated = out.search(FABRICATED_RESULT_RE);
+      if (fabricated !== -1) out = out.slice(0, fabricated);
+      out = out.replace(CALL_NARRATION_RE, '');
+   }
+   out = out.replace(/<\/?background-result>/gi, '').replace(HINT_ECHO_RE, '').replace(/\n{3,}/g, '\n\n').trim();
+   return /^[#*`\-_=>\s]*$/.test(out) ? '' : out;
+}
+
 function buildToolResultFromJimmyRaw(raw, toolContext, recentToolHistory = null) {
    const parsed = parseJimmyResponse(raw);
    // Repair before the repeat guard so it compares the call that is actually sent.
    const toolParsed = finalizeToolCalls(parseToolCalls(parsed.content, toolContext), toolContext);
-   toolParsed.textContent = restoreToolNames(toolParsed.textContent, toolContext);
+   toolParsed.textContent = restoreToolNames(cleanModelText(toolParsed.textContent, toolParsed.toolCalls.length > 0), toolContext);
    return {
       raw,
       stats: parsed.stats,
@@ -1078,6 +1102,16 @@ function followUpToolHint(messages) {
       : `\nThe user's new request is: "${quoted}"\nIf it needs files, commands or other actions, call the matching tool now; otherwise answer in plain text.`;
 }
 
+// The upstream model is text-only; an image turn becomes a note so the turn is not lost.
+const IMAGE_PART_TYPES = new Set(['image_url', 'image', 'input_image']);
+const IMAGE_PLACEHOLDER = '[image omitted: this model cannot see images]';
+
+// With tools off the model copies any call markup it sees, so past calls become plain notes.
+function renderHistoryCalls(calls, toolsOn) {
+   if (toolsOn) return `${TOOL_CALLS_START}\n${JSON.stringify(calls)}\n${TOOL_CALLS_END}`;
+   return calls.map(call => `(Called tool "${call.name}" with ${JSON.stringify(call.arguments ?? {})}.)`).join('\n');
+}
+
 function isToolResultMessage(message) {
    return message?.role === 'user' && /^Tool "[^"]*" (returned|error):/.test(message.content || '');
 }
@@ -1134,26 +1168,35 @@ function fitJimmyRequest(request) {
       firstKeptIndex = i;
    }
 
-   // Never start on an assistant turn or an orphan tool result.
-   while (kept.length > 1 && (kept[0].role === 'assistant' || isToolResultMessage(kept[0]))) {
-      remaining += estimateTokens(kept.shift().content);
-      firstKeptIndex++;
-   }
-
-   let requestIndex = -1;
-   for (let i = firstKeptIndex - 1; i >= 0; i--) {
-      if (source[i].role === 'user' && !isToolResultMessage(source[i]) && userRequestText(source[i].content)) { requestIndex = i; break; }
-   }
-   if (requestIndex >= 0 && remaining > 40) {
-      const prefix = '[Earlier conversation trimmed to fit context.] Original request:\n';
-      const text = userRequestText(source[requestIndex].content);
-      const clippedRequest = clipToTokens(clipMiddle(text, 1200), remaining - estimateTokens(prefix));
-      if (clippedRequest.length >= 80 || clippedRequest.length === text.length) {
-         const summary = prefix + clippedRequest;
-         remaining -= estimateTokens(summary);
-         if (kept[0] && kept[0].role === 'user') kept[0] = { ...kept[0], content: summary + '\n\n' + kept[0].content };
-         else kept.unshift({ role: 'user', content: summary });
+   // When the request that started this tool chain fell out of the window, restate it in front.
+   const isRequest = m => m.role === 'user' && !isToolResultMessage(m) && !!userRequestText(m.content);
+   const prefix = '[Earlier conversation trimmed to fit context.] Original request:\n';
+   let summarized = false;
+   if (!kept.some(isRequest)) {
+      let requestIndex = -1;
+      for (let i = firstKeptIndex - 1; i >= 0; i--) {
+         if (isRequest(source[i])) { requestIndex = i; break; }
       }
+      if (requestIndex >= 0) {
+         const text = userRequestText(source[requestIndex].content);
+         const wanted = Math.min(400, estimateTokens(prefix + clipMiddle(text, 1200)));
+         while (kept.length > 1 && remaining < wanted) remaining += estimateTokens(kept.shift().content);
+         if (remaining > 40) {
+            const clippedRequest = clipToTokens(clipMiddle(text, 1200), remaining - estimateTokens(prefix));
+            if (clippedRequest.length >= 80 || clippedRequest.length === text.length) {
+               const summary = prefix + clippedRequest;
+               remaining -= estimateTokens(summary);
+               if (kept[0] && kept[0].role === 'user') kept[0] = { ...kept[0], content: summary + '\n\n' + kept[0].content };
+               else kept.unshift({ role: 'user', content: summary });
+               summarized = true;
+            }
+         }
+      }
+   }
+   if (!summarized && kept[0]?.role === 'assistant') {
+      const note = { role: 'user', content: '[Earlier conversation trimmed to fit context.]' };
+      remaining -= estimateTokens(note.content);
+      kept.unshift(note);
    }
 
    chatOptions.systemPrompt = systemPrompt;
@@ -1325,7 +1368,9 @@ const FILE_EDIT_TOOLS = {
    Edit: { path: 'file_path', from: 'old_string', to: 'new_string', all: 'replace_all' },
    edit: { path: 'path', from: 'oldString', to: 'newString', all: 'replaceAll' }
 };
-const SHELL_TOOLS = { Bash: 'command', exec_command: 'cmd', shell: 'command' };
+const SHELL_TOOLS = { Bash: 'command', bash: 'command', exec_command: 'cmd', shell: 'command' };
+// Tools known not to change files; any other unknown tool clears the file history.
+const NON_WRITING_TOOLS = new Set(['glob', 'grep', 'list', 'Glob', 'Grep', 'LS', 'webfetch', 'websearch', 'WebFetch', 'WebSearch', 'question', 'AskUserQuestion', 'TodoWrite', 'todowrite', 'todoread', 'skill', 'Skill', 'update_plan', 'view_image', 'write_stdin', 'Task', 'task']);
 const SHELL_MUTATION_RE = />|\b(sed|mv|rm|cp|tee|git|patch|perl|truncate|touch|dd|install|rsync|unzip|tar)\b|\b(python\d*|node|ruby|bash|sh|zsh)\s+-[ce]\b/;
 const APPEND_INTENT_RE = /\b(add|append|insert)\b/i;
 const OVERWRITE_INTENT_RE = /\b(overwrite|replace|rewrite|reset|clear|empty|update|change|set|bump|modify|fix|rename|refactor)\b/i;
@@ -1405,9 +1450,13 @@ function knownFiles(messages, cwd) {
          if (shellMayWrite(args[shellField])) files.clear();
          continue;
       }
-      if (message.is_error || /^\s*(<tool_use_error>|error\b)/i.test(result)) continue;
       const readField = FILE_READ_TOOLS[call.name];
       const edit = FILE_EDIT_TOOLS[call.name];
+      if (!readField && !edit && !FILE_WRITE_TOOLS[call.name] && !NON_WRITING_TOOLS.has(call.name)) {
+         files.clear();
+         continue;
+      }
+      if (message.is_error || /^\s*(<tool_use_error>|error\b)/i.test(result)) continue;
       if (readField && pathArg(args, readField)) {
          const partial = args.limit && args.limit < READ_LINE_LIMIT;
          set(pathArg(args, readField), partial ? undefined : numberedToText(result));
@@ -1452,8 +1501,20 @@ function toolHistory(messages, system) {
 const PLAIN_TEXT_FILE_RE = /\.(txt|md|markdown|log|csv|rst)$/i;
 
 // Fixes newlines the model escaped twice; escapes inside string literals are real code.
+// Mixed text (real line breaks plus a few literal \n): only the \n outside string literals become line breaks.
+const LITERAL_OR_ESCAPED_NEWLINE_RE = /"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`|\\n/g;
+
+function unescapeMixedText(value, plainText) {
+   if (!/\\n/.test(value)) return value;
+   if (plainText) return /\\(?!n)|`/.test(value) ? value : value.replace(/\\n/g, '\n');
+   // Regex literals and comments can hold a real \n; leave those files alone.
+   if (/(^|[=(,:!&|?;{}\s])\/(?:\\.|[^/\\\n])+\/[gimsuy]*/m.test(value) || /(#|\/\/)[^\n]*\\n/.test(value.replace(LITERAL_OR_ESCAPED_NEWLINE_RE, m => m === '\\n' ? m : ''))) return value;
+   return value.replace(LITERAL_OR_ESCAPED_NEWLINE_RE, match => match === '\\n' ? '\n' : match);
+}
+
 function unescapeFlatText(value, plainText = false) {
-   if (typeof value !== 'string' || value.includes('\n')) return value;
+   if (typeof value !== 'string') return value;
+   if (value.includes('\n')) return unescapeMixedText(value, plainText);
    // Other backslashes (C:\new\data) mean the text really contains backslashes.
    if (plainText && /\\(?!n)/.test(value)) plainText = false;
    if ((value.match(/\\n/g) || []).length < (plainText ? 1 : 2)) return value;
@@ -1466,6 +1527,79 @@ function unescapeFlatText(value, plainText = false) {
 
 function forceUnescape(value) {
    return value.replace(/\\r\\n|\\n/g, '\n').replace(/\\t/g, '\t').replace(/\\"/g, '"');
+}
+
+// Line numbers copied from a Read result; only trusted once the stripped text is found in the file.
+const READ_LINE_NUMBER_RE = /^[ \t]*\d+(?:\t|: |\u2192| )/;
+
+function stripReadLineNumbers(text) {
+   const lines = text.split('\n');
+   const filled = lines.filter(line => line.trim());
+   if (!filled.length || !filled.every(line => READ_LINE_NUMBER_RE.test(line))) return null;
+   return lines.map(line => line.replace(READ_LINE_NUMBER_RE, '')).join('\n');
+}
+
+// In new_string only the copied context lines lose their numbers; new lines are kept as written.
+function stripCopiedLineNumbers(to, strippedFrom) {
+   const known = new Set(strippedFrom.split('\n').map(line => line.trim()).filter(Boolean));
+   return to.split('\n').map(line => {
+      const bare = line.replace(READ_LINE_NUMBER_RE, '');
+      return bare !== line && known.has(bare.trim()) ? bare : line;
+   }).join('\n');
+}
+
+// Finds the one run of whole file lines equal to text after trimming each line; null when absent or ambiguous.
+function matchFileLines(file, text) {
+   const want = text.split('\n');
+   const lead = !want[0].trim(), trail = want.length > 1 && !want[want.length - 1].trim();
+   while (want.length && !want[0].trim()) want.shift();
+   while (want.length && !want[want.length - 1].trim()) want.pop();
+   if (!want.length) return null;
+   const lines = file.split('\n');
+   let hit = -1;
+   for (let i = 0; i + want.length <= lines.length; i++) {
+      if (!want.every((line, j) => line.trim() === lines[i + j].trim())) continue;
+      if (hit !== -1) return null;
+      hit = i;
+   }
+   if (hit === -1) return null;
+   const found = lines.slice(hit, hit + want.length);
+   const indentOf = line => line.match(/^[ \t]*/)[0];
+   // Each indent the model used maps to the file's indent on the same line; other lines shift like the first.
+   const indentMap = new Map();
+   want.forEach((line, j) => { if (line.trim() && !indentMap.has(indentOf(line))) indentMap.set(indentOf(line), indentOf(found[j])); });
+   const modelIndent = indentOf(want[0]), fileIndent = indentOf(found[0]);
+   const reindent = to => {
+      let value = to;
+      if (lead) value = value.replace(/^\n+/, '');
+      if (trail) value = value.replace(/\n+$/, '');
+      return value.split('\n').map(line => {
+         if (!line.trim()) return line;
+         const indent = indentOf(line);
+         if (indentMap.has(indent)) return indentMap.get(indent) + line.slice(indent.length);
+         return line.startsWith(modelIndent) ? fileIndent + line.slice(modelIndent.length) : line;
+      }).join('\n');
+   };
+   return { text: found.join('\n'), reindent };
+}
+
+// Maps an old_string the model copied loosely (escaped newlines, Read line numbers, other indentation) to the exact file text.
+function matchFileText(file, from) {
+   const bases = [{ text: from, fix: to => to }];
+   const unescaped = forceUnescape(from);
+   if (unescaped !== from) bases.push({ text: unescaped, fix: forceUnescape });
+   for (const base of [...bases]) {
+      const stripped = stripReadLineNumbers(base.text);
+      if (stripped !== null) bases.push({ text: stripped, fix: to => stripCopiedLineNumbers(base.fix(to), stripped) });
+   }
+   for (const base of bases.slice(1)) {
+      if (file.includes(base.text)) return { text: base.text, fixTo: base.fix };
+   }
+   for (const base of bases) {
+      const lines = matchFileLines(file, base.text);
+      if (lines) return { text: lines.text, fixTo: to => lines.reindent(base.fix(to)) };
+   }
+   return null;
 }
 
 function baseName(path) {
@@ -1491,6 +1625,32 @@ function repairFileArgs(name, args, history) {
       if (typeof current === 'string' && fixed !== from && !current.includes(from) && current.includes(fixed)) {
          out = { ...out, [edit.from]: fixed };
          if (typeof out[edit.to] === 'string') out = { ...out, [edit.to]: forceUnescape(out[edit.to]) };
+      }
+   }
+
+   // Stray spaces around old_string make the edit miss; trim them when only the trimmed text is in the file.
+   if (edit && typeof out[edit.from] === 'string' && out[edit.from].trim() && out[edit.from] !== out[edit.from].trim()) {
+      const current = lookupFile(history, pathArg(out, edit.path));
+      const from = out[edit.from];
+      const lead = /^[ \t]/.test(from), trail = /[ \t]$/.test(from);
+      const trim = value => {
+         let v = value;
+         if (lead) v = v.replace(/^[ \t]+/, '');
+         if (trail) v = v.replace(/[ \t]+$/, '');
+         return v;
+      };
+      if (typeof current === 'string' && !current.includes(from) && current.includes(trim(from))) {
+         out = { ...out, [edit.from]: trim(from) };
+         if (typeof out[edit.to] === 'string') out = { ...out, [edit.to]: trim(out[edit.to]) };
+      }
+   }
+
+   if (edit && typeof out[edit.from] === 'string' && out[edit.from].trim()) {
+      const current = lookupFile(history, pathArg(out, edit.path));
+      const match = typeof current === 'string' && !current.includes(out[edit.from]) ? matchFileText(current, out[edit.from]) : null;
+      if (match) {
+         out = { ...out, [edit.from]: match.text };
+         if (typeof out[edit.to] === 'string') out = { ...out, [edit.to]: match.fixTo(out[edit.to]) };
       }
    }
 
@@ -1573,9 +1733,11 @@ function finalizeToolCalls(result, toolContext) {
       const parsed = isString ? normalizeToolArguments(call.arguments) : (call.arguments ?? {});
       const fixed = repairFileArgs(call.name, repairKnownToolArgs(call.name, coerceToolArgs(parsed, def.parameters)), toolContext?.history);
       const error = schemaError(fixed, visibleParameters(call.name, def.parameters));
+      const edit = FILE_EDIT_TOOLS[call.name];
       if (error) argError = { reason: 'invalid_arguments', toolName: call.name, error };
-      else if (editAlreadyApplied(call.name, fixed, toolContext?.history)) {
-         const edit = FILE_EDIT_TOOLS[call.name];
+      else if (edit && typeof fixed[edit.from] === 'string' && fixed[edit.from] === fixed[edit.to]) {
+         argError = { reason: 'invalid_arguments', toolName: call.name, error: `${edit.from} and ${edit.to} are identical, so the edit changes nothing` };
+      } else if (editAlreadyApplied(call.name, fixed, toolContext?.history)) {
          argError = { reason: 'edit_already_applied', toolName: call.name, file: pathArg(fixed, edit.path), text: fixed[edit.to] };
       }
       return { ...call, arguments: isString ? JSON.stringify(fixed) : fixed };
@@ -1596,11 +1758,13 @@ function rateLimitHeaders(response) {
    return { 'Retry-After': value && /^\d{1,5}$/.test(value.trim()) ? value.trim() : DEFAULT_RETRY_AFTER };
 }
 
-function corsHeaders() {
+// Preflight echoes the requested headers; browser SDKs send x-stainless-* and anthropic-dangerous-direct-browser-access.
+function corsHeaders(requestedHeaders = '') {
+   const requested = String(requestedHeaders || '').trim();
    return {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD',
-      'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta',
+      'Access-Control-Allow-Headers': /^[\w\-, ]{1,2000}$/.test(requested) ? requested : 'Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta',
       'Access-Control-Max-Age': '86400'
    };
 }
@@ -1936,15 +2100,33 @@ async function sendChat(env, requestBody) {
    return response;
 }
 
+// The timer covers the body too: it is reset on every chunk, so a stalled upstream is aborted.
 async function fetchUpstream(url, init) {
    const controller = new AbortController();
-   const timeout = setTimeout(() => controller.abort(), DEFAULT_TIMEOUT_MS);
-
+   let timeout = setTimeout(() => controller.abort(), DEFAULT_TIMEOUT_MS);
+   let response;
    try {
-      return await fetch(url, { ...init, signal: controller.signal });
-   } finally {
+      response = await fetch(url, { ...init, signal: controller.signal });
+   } catch (error) {
       clearTimeout(timeout);
+      throw error;
    }
+   clearTimeout(timeout);
+   if (!response.body) return response;
+   let output;
+   const idle = () => {
+      clearTimeout(timeout);
+      timeout = setTimeout(() => {
+         controller.abort();
+         try { output.error(new Error('Upstream stopped sending data')); } catch (_) { /* already closed */ }
+      }, DEFAULT_TIMEOUT_MS);
+   };
+   const body = response.body.pipeThrough(new TransformStream({
+      start(stream) { output = stream; idle(); },
+      transform(chunk, stream) { idle(); stream.enqueue(chunk); },
+      flush() { clearTimeout(timeout); }
+   }));
+   return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
 }
 
 async function collectToolResultWithRetry(firstResponse, upstreamRequest, sendUpstream, toolState) {
@@ -2337,7 +2519,7 @@ async function handleOpenAINonStreamingResponse(upstreamResponse, requestModel, 
    const raw = await upstreamResponse.text();
    const parsed = parseJimmyResponse(raw);
 
-   const { toolCalls, textContent } = hasTools ? parseToolCalls(parsed.content) : { toolCalls: [], textContent: parsed.content };
+   const { toolCalls, textContent } = hasTools ? parseToolCalls(parsed.content) : { toolCalls: [], textContent: stripLeakedToolMarkup(parsed.content) || parsed.content };
    const hasToolCalls = toolCalls.length > 0;
 
    const message = { role: 'assistant', content: textContent || null };
@@ -2464,7 +2646,7 @@ async function handleAnthropicNonStreamingResponse(upstreamResponse, requestMode
    const raw = await upstreamResponse.text();
    const parsed = parseJimmyResponse(raw);
 
-   const { toolCalls, textContent } = hasTools ? parseToolCalls(parsed.content) : { toolCalls: [], textContent: parsed.content };
+   const { toolCalls, textContent } = hasTools ? parseToolCalls(parsed.content) : { toolCalls: [], textContent: stripLeakedToolMarkup(parsed.content) || parsed.content };
    const hasToolCalls = toolCalls.length > 0;
 
    const contentBlocks = [];
@@ -2570,11 +2752,11 @@ async function handleOpenAIChatCompletions(req, env) {
       if (toolsProvided && Array.isArray(body.messages)) {
          for (let i = 0; i < body.messages.length; i++) {
             const msg = body.messages[i];
-            if (msg.role === 'tool' && !msg.name && msg.tool_call_id) {
+            if (msg?.role === 'tool' && !msg.name && msg.tool_call_id) {
                for (let j = i - 1; j >= 0; j--) {
                   const prev = body.messages[j];
-                  if (prev.role === 'assistant' && Array.isArray(prev.tool_calls)) {
-                     const match = prev.tool_calls.find(tc => tc.id === msg.tool_call_id);
+                  if (prev?.role === 'assistant' && Array.isArray(prev.tool_calls)) {
+                     const match = prev.tool_calls.find(tc => tc?.id === msg.tool_call_id);
                      if (match) { msg.name = match.function?.name || match.name; break; }
                   }
                }
@@ -2600,16 +2782,15 @@ async function handleOpenAIChatCompletions(req, env) {
                if (typeof part === 'string') {
                   textParts.push(part);
                } else if (part && typeof part === 'object') {
-                  if (typeof part.text === 'string') textParts.push(part.text);
-                  else if (typeof part.content === 'string') textParts.push(part.content);
-
                   if (!attachment && role === 'user' && part.type === 'file' && typeof part.name === 'string' && typeof part.content === 'string') {
                      attachment = {
                         name: part.name,
                         size: typeof part.size === 'number' ? part.size : part.content.length,
                         content: part.content
                      };
-                  }
+                  } else if (typeof part.text === 'string') textParts.push(part.text);
+                  else if (typeof part.content === 'string') textParts.push(part.content);
+                  else if (IMAGE_PART_TYPES.has(part.type)) textParts.push(IMAGE_PLACEHOLDER);
                }
             }
             content = textParts.join('\n');
@@ -2624,14 +2805,14 @@ async function handleOpenAIChatCompletions(req, env) {
             try {
                tcJson = msg.tool_calls.map(tc => ({
                   name: getQwenNameForTool(tc.function?.name || tc.name, toolContext),
-                  arguments: typeof tc.function?.arguments === 'string'
-                     ? (tc.function.arguments.trim() ? JSON.parse(tc.function.arguments) : {})
-                     : (tc.function?.arguments || tc.arguments || {})
+                  arguments: typeof tc?.function?.arguments === 'string'
+                     ? (safeJsonParse(tc.function.arguments).ok ? safeJsonParse(tc.function.arguments).value : {})
+                     : (tc?.function?.arguments || tc?.arguments || {})
                }));
             } catch (e) {
-               return fail(400, 'Malformed JSON in tool_calls[].function.arguments', 'invalid_tool_call');
+               return fail(400, 'Malformed tool_calls entry', 'invalid_tool_call');
             }
-            const tcText = `${TOOL_CALLS_START}\n${JSON.stringify(tcJson)}\n${TOOL_CALLS_END}`;
+            const tcText = renderHistoryCalls(tcJson, toolsOn);
             content = content ? `${content}\n${tcText}` : tcText;
          }
 
@@ -2645,7 +2826,7 @@ async function handleOpenAIChatCompletions(req, env) {
          }
 
          if (!content) continue;
-         if (role === 'system') {
+         if (role === 'system' || role === 'developer') {
             systemPrompts.push(content);
          } else if (role === 'user' || role === 'assistant') {
             chatMessages.push({ role, content });
@@ -2870,7 +3051,7 @@ async function handleAnthropicMessages(req, env) {
                      try { parsedInput = JSON.parse(block.input); } catch (_) { parsedInput = {}; }
                   }
                   const tcObj = [{ name: getQwenNameForTool(block.name, toolContext), arguments: parsedInput }];
-                  parts.push(`${TOOL_CALLS_START}\n${JSON.stringify(tcObj)}\n${TOOL_CALLS_END}`);
+                  parts.push(renderHistoryCalls(tcObj, toolsOn));
                } else if (block.type === 'tool_result' && msg.role === 'user') {
                   let resultContent = '';
                   if (typeof block.content === 'string') {
@@ -2885,8 +3066,8 @@ async function handleAnthropicMessages(req, env) {
                   let toolName = block.tool_use_id || 'unknown';
                   if (block.tool_use_id) {
                      for (const prevMsg of body.messages) {
-                        if (prevMsg.role !== 'assistant' || !Array.isArray(prevMsg.content)) continue;
-                        const match = prevMsg.content.find(b => b.type === 'tool_use' && b.id === block.tool_use_id);
+                        if (prevMsg?.role !== 'assistant' || !Array.isArray(prevMsg.content)) continue;
+                        const match = prevMsg.content.find(b => b?.type === 'tool_use' && b.id === block.tool_use_id);
                         if (match) { toolName = match.name || toolName; break; }
                      }
                   }
@@ -2896,6 +3077,8 @@ async function handleAnthropicMessages(req, env) {
                   } else {
                      parts.push(`Tool "${toolName}" returned:\n${trimNumberedTail(resultContent) || '(empty)'}`);
                   }
+               } else if (block.type === 'image' && msg.role === 'user') {
+                  parts.push(IMAGE_PLACEHOLDER);
                }
             }
             content = parts.join('\n');
@@ -3469,7 +3652,7 @@ async function handleChatJimmyRoute(req, env) {
    if (!path) path = '/';
 
    if (req.method === 'OPTIONS') {
-      return new Response(null, { status: 204, headers: corsHeaders() });
+      return new Response(null, { status: 204, headers: corsHeaders(req.headers.get('access-control-request-headers')) });
    }
 
    if (path === '/' || path === '/api') {
@@ -3503,15 +3686,41 @@ async function handleChatJimmyRoute(req, env) {
       return handleAnthropicMessages(req, env);
    }
 
+   if (/^\/(?:v1\/|api\/)?messages\/count_tokens$/.test(path) && req.method === 'POST') {
+      return handleCountTokens(req, env);
+   }
+
    if ((path === '/v1/responses' || path === '/responses' || path === '/api/responses') && req.method === 'POST') {
       return handleOpenAIResponses(req, env);
    }
 
+   // API clients get a JSON 404; a browser opening an unknown page is sent to the site.
+   if (req.method !== 'GET' || /^\/(?:v1|api)(?:\/|$)/.test(path)) {
+      return json(404, { error: { message: `Unknown endpoint: ${req.method} ${path}`, type: 'not_found_error', code: 'not_found' } });
+   }
    return new Response(null, { status: 302, headers: { Location: BASE_URL, ...corsHeaders() } });
+}
+
+// Anthropic token counting, estimated the same way the context trimming is.
+async function handleCountTokens(req, env) {
+   const authError = checkAuth(req, env, 'anthropic');
+   if (authError) return authError;
+   const body = await readBodyText(req);
+   if (body.tooLarge) return json(413, { type: 'error', error: { type: 'request_too_large', message: 'Request body too large' } });
+   const parsed = safeJsonParse(body.text);
+   if (!parsed.ok || !parsed.value || typeof parsed.value !== 'object') {
+      return json(400, { type: 'error', error: { type: 'invalid_request_error', message: 'Invalid JSON body' } });
+   }
+   const { system, messages, tools } = parsed.value;
+   return json(200, { input_tokens: estimateTokens(JSON.stringify({ system, messages, tools })) });
 }
 
 export default {
    async fetch(req, env) {
-      return handleChatJimmyRoute(req, env);
+      try {
+         return await handleChatJimmyRoute(req, env);
+      } catch (error) {
+         return json(502, { error: { message: `Upstream request failed: ${error?.message || 'unknown error'}`, type: 'upstream_error', code: 'upstream_error' } });
+      }
    }
 }
