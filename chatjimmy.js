@@ -3293,8 +3293,9 @@ async function handleHealthRequest() {
 }
 
 // Clients size their history from these limits; the proxy itself fits every request into CONTEXT_TOKENS.
-// A large advertised window stops clients (opencode) from compacting the chat before the proxy can.
-const ADVERTISED_CONTEXT_TOKENS = 131072;
+// Well above any client's system prompt + tools + output, so clients (opencode) never compact on the first turn,
+// yet small enough that long histories stay within the Worker's CPU and body limits.
+const ADVERTISED_CONTEXT_TOKENS = 32768;
 const ADVERTISED_OUTPUT_TOKENS = 4096;
 const MODEL_CREATED = 1690000000;
 

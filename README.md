@@ -154,7 +154,7 @@ Add a provider to `~/.config/opencode/opencode.json`:
       "name": "Jimmy",
       "options": { "baseURL": "https://your-worker.example.com/v1", "apiKey": "YOUR_API_KEY" },
       "models": {
-        "llama3.1-8B": { "name": "llama3.1-8B (Jimmy)", "tool_call": true, "limit": { "context": 131072, "output": 4096 } }
+        "llama3.1-8B": { "name": "llama3.1-8B (Jimmy)", "tool_call": true, "limit": { "context": 32768, "output": 4096 } }
       }
     }
   },
@@ -162,7 +162,7 @@ Add a provider to `~/.config/opencode/opencode.json`:
 }
 ```
 
-Keep `limit.context` large. The proxy fits every request into the 6,144-token upstream context itself. With a small limit, opencode compacts the conversation before the first reply, and your message is lost in that summary.
+Keep `limit.context` at about 32K. The proxy fits every request into the 6,144-token upstream context itself. Below ~16K, opencode compacts the conversation before the first reply, and your message is lost in that summary.
 
 ### Client settings
 
@@ -172,7 +172,7 @@ Keep `limit.context` large. The proxy fits every request into the 6,144-token up
 | -------------------------- | ------------- | --------------------------------------------------------------------------- |
 | Base URL                   | `https://your-worker.example.com/v1` | OpenAI-compatible apps (Cherry Studio, opencode, Continue, ...) |
 | Model                      | `llama3.1-8B` | Any name works; upstream serves only this model                             |
-| Context window             | `131072`      | The proxy compacts to 6,144 tokens; a small value makes clients compact first |
+| Context window             | `32768`       | The proxy compacts to 6,144 tokens; below ~16K clients compact on the first turn, far above wastes CPU on huge histories |
 | Max output tokens          | `1280`–`4096` | Output shares the 6,144-token context, so long prompts get shorter replies  |
 | Context messages (chat apps) | `10`–`20`   | Older turns get summarized anyway                                           |
 | Vision / reasoning         | off           | Text only                                                                   |
