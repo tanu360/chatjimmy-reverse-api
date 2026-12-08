@@ -177,7 +177,12 @@ function resolveToolName(name, toolContext) {
    if (keyed) return keyed;
 
    const reversed = fromQwenToolName(trimmed);
-   return toolContext.nameMap.get(reversed) || toolContext.keyMap.get(toolAliasKey(reversed)) || null;
+   const found = toolContext.nameMap.get(reversed) || toolContext.keyMap.get(toolAliasKey(reversed));
+   if (found) return found;
+
+   // A namespace prefix such as muse.read_file or functions.bash names the bare tool.
+   const dot = trimmed.lastIndexOf('.');
+   return dot > 0 && dot < trimmed.length - 1 ? resolveToolName(trimmed.slice(dot + 1), toolContext) : null;
 }
 
 function getQwenNameForTool(name, toolContext) {
@@ -717,12 +722,49 @@ function parseToolCalls(text, toolContext = null) {
       }
    }
 
+   // The model sometimes wraps a call in a tag named after the tool: <write_file>{...}</write_file>.
+   if (state.toolCalls.length === 0 && toolContext?.hasTools) collectToolNameTags(sourceText, toolContext, state);
+
    return {
       toolCalls: state.toolCalls,
       textContent: removeRanges(sourceText, state.ranges),
       invalidToolCalls: state.invalidToolCalls,
       sawToolSyntax: state.sawToolSyntax
    };
+}
+
+const TOOL_NAME_TAG_RE = /(?:^|\n)[ \t]*<([A-Za-z_][\w.-]*)>/g;
+
+function collectToolNameTags(text, toolContext, state) {
+   let match;
+   TOOL_NAME_TAG_RE.lastIndex = 0;
+   while ((match = TOOL_NAME_TAG_RE.exec(text)) !== null) {
+      const tag = match[1];
+      const name = resolveToolName(tag, toolContext);
+      if (!name) continue;
+      const open = match.index + match[0].length;
+      const start = open - tag.length - 2;
+      const close = text.indexOf(`</${tag}>`, open);
+      const bodyEnd = close === -1 ? text.length : close;
+      const end = close === -1 ? text.length : close + tag.length + 3;
+      const body = unwrapMarkdownFence(text.slice(open, bodyEnd).trim());
+      let parsed = safeJsonParse(body);
+      if (!parsed.ok) parsed = safeJsonParse(repairLooseToolJson(body));
+      let value = parsed.ok ? parsed.value : null;
+      if (Array.isArray(value) && value.length === 1) value = value[0];
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+         // A bare or broken tag is a failed call, not an answer.
+         state.invalidToolCalls.push({ source: 'tool_name_tag', reason: 'malformed_json' });
+         state.ranges.push([start, end]);
+         state.sawToolSyntax = true;
+         return;
+      }
+      const explicit = typeof value.name === 'string' && resolveToolName(value.name, toolContext)
+         && (value.arguments !== undefined || value.parameters !== undefined || value.input !== undefined);
+      const payload = explicit ? value : { name: tag, arguments: value };
+      addParsedToolPayload(JSON.stringify(payload), [start, end], 'tool_name_tag', toolContext, state);
+      return;
+   }
 }
 
 function detectRepeatedToolCallIssue(toolCalls, recentToolHistory, toolContext) {
@@ -791,6 +833,20 @@ function buildToolCorrectionPrompt(issue, toolContext) {
          'Do NOT apply it again. Continue with the next step of the user\'s request, or answer in plain text if it is complete.'
       ].join('\n');
    }
+   if (reason === 'read_only_request') {
+      return [
+         '# Read-Only Request Correction',
+         `The user did not ask to create or change any file, so do NOT write or edit ${issue.file || 'files'}.`,
+         'Answer the user in plain text from the tool results you already have, or call a read-only tool if you still need information.'
+      ].join('\n');
+   }
+   if (reason === 'write_unchanged') {
+      return [
+         '# Unchanged Write Correction',
+         `${issue.file} already has exactly that content, so the write changes nothing.`,
+         'Do NOT write it again. If the user only asked to see or explain the file, answer in plain text from the tool result. Otherwise continue with the next step of the request.'
+      ].join('\n');
+   }
    if (reason === 'invalid_arguments') {
       const tool = toolContext?.tools?.find(t => t.originalName === issue.toolName);
       const params = tool?.parameters ? JSON.stringify(compactSchema(cleanSchema(visibleParameters(tool.originalName, tool.parameters)))) : '';
@@ -857,8 +913,10 @@ function cleanModelText(text, hasCalls) {
       if (fabricated !== -1) out = out.slice(0, fabricated);
       out = out.replace(CALL_NARRATION_RE, '');
    }
-   out = out.replace(/<\/?background-result>/gi, '').replace(HINT_ECHO_RE, '').replace(/\n{3,}/g, '\n\n').trim();
-   return /^[#*`\-_=>\s]*$/.test(out) ? '' : out;
+   // An empty tag pair (<bash></bash>) is left over from a call written next to it.
+   out = out.replace(/<\/?background-result>/gi, '').replace(/<([A-Za-z_][\w.-]*)>\s*<\/\1>/g, '').replace(HINT_ECHO_RE, '').replace(/\n{3,}/g, '\n\n').trim();
+   // Stray markdown or an empty JSON list ("[]", "{}") is not an answer.
+   return /^[#*`\-_=>\s]*$/.test(out) || /^[\s[\]{}]*$/.test(out) ? '' : out;
 }
 
 function buildToolResultFromJimmyRaw(raw, toolContext, recentToolHistory = null) {
@@ -878,10 +936,14 @@ function buildToolResultFromJimmyRaw(raw, toolContext, recentToolHistory = null)
 // A call that is still invalid after the retry is dropped; the client would only bounce it back.
 function dropInvalidToolCall(toolResult) {
    const issue = toolResult.issue;
-   if (issue?.reason !== 'invalid_arguments' && issue?.reason !== 'edit_already_applied') return toolResult;
+   if (!['invalid_arguments', 'edit_already_applied', 'write_unchanged', 'read_only_request'].includes(issue?.reason)) return toolResult;
    const fallback = issue.reason === 'edit_already_applied'
       ? `${issue.file} already has that change, so no edit is needed.`
-      : `I could not form a valid ${issue.toolName} call (${issue.error}). Please rephrase the request.`;
+      : issue.reason === 'read_only_request'
+         ? 'You did not ask me to change any files, so I left them as they are.'
+         : issue.reason === 'write_unchanged'
+         ? `${issue.file} already has that content, so no write is needed.`
+         : `I could not form a valid ${issue.toolName} call (${issue.error}). Please rephrase the request.`;
    return { ...toolResult, toolCalls: [], textContent: toolResult.textContent || fallback, issue: null };
 }
 
@@ -1322,6 +1384,46 @@ function schemaError(value, schema, path = 'arguments') {
 // Question tools need a short header; the model often leaves it out or makes it too long.
 const QUESTION_HEADER_MAX = { question: 30, AskUserQuestion: 12 };
 
+// Other names the model uses for file tool arguments.
+const FILE_ARG_ALIASES = {
+   path: ['file_path', 'filePath', 'path', 'file', 'filename', 'file_name', 'name'],
+   content: ['content', 'contents', 'code', 'text', 'body', 'data'],
+   from: ['old_string', 'oldString', 'find', 'old', 'search', 'old_text'],
+   to: ['new_string', 'newString', 'replace', 'new', 'replacement', 'new_text']
+};
+
+function aliasFileArgs(name, args, schema) {
+   if (!args || typeof args !== 'object') return args;
+   const write = FILE_WRITE_TOOLS[name];
+   const edit = FILE_EDIT_TOOLS[name];
+   const read = FILE_READ_TOOLS[name];
+   const wanted = write ? [[write[0], 'path'], [write[1], 'content']]
+      : edit ? [[edit.path, 'path'], [edit.from, 'from'], [edit.to, 'to']]
+      : read ? [[read, 'path']] : [];
+   const props = schema?.properties || {};
+   let out = args;
+   for (const [name, kind] of wanted) {
+      // Older opencode releases name the path filePath.
+      const field = kind === 'path' && !(name in props) && 'filePath' in props ? 'filePath' : name;
+      if (out[field] !== undefined) continue;
+      const alias = FILE_ARG_ALIASES[kind].find(key => key !== field && !(key in props) && typeof out[key] === 'string');
+      if (!alias) continue;
+      out = { ...out, [field]: out[alias] };
+      delete out[alias];
+   }
+   return out;
+}
+
+// opencode and Muse require a short description for every shell command; the model often leaves it out.
+function fillShellDescription(name, args, schema) {
+   const field = SHELL_TOOLS[name];
+   if (!field || !args || typeof args !== 'object' || typeof args[field] !== 'string' || !args[field].trim()) return args;
+   if (!Array.isArray(schema?.required) || !schema.required.includes('description')) return args;
+   if (typeof args.description === 'string' && args.description.trim()) return args;
+   const words = args[field].trim().split(/\s+/).slice(0, 4).join(' ');
+   return { ...args, description: `Run ${words}`.slice(0, 60) };
+}
+
 function repairQuestionArgs(name, args) {
    const max = QUESTION_HEADER_MAX[name];
    if (!max || !Array.isArray(args?.questions)) return args;
@@ -1344,7 +1446,8 @@ function repairQuestionArgs(name, args) {
 const HIDDEN_TOOL_PARAMS = {
    exec_command: ['justification', 'prefix_rule', 'sandbox_permissions', 'login', 'tty', 'workdir', 'shell', 'yield_time_ms', 'max_output_tokens'],
    Bash: ['dangerouslyDisableSandbox', 'timeout', 'run_in_background'],
-   shell: ['timeout', 'background', 'workdir']
+   shell: ['timeout', 'background', 'workdir'],
+   bash: ['login', 'max_output_tokens', 'sandbox_permissions', 'shell', 'timeout_ms', 'tty', 'workdir', 'yield_time_ms']
 };
 
 // Write/Edit descriptions that steer the model away from overwriting files.
@@ -1363,12 +1466,13 @@ function toolDescription(tool, toolContext) {
 }
 
 const FILE_WRITE_TOOLS = { Write: ['file_path', 'content'], write_file: ['path', 'content'], write: ['path', 'content'] };
-const FILE_READ_TOOLS = { Read: 'file_path', read: 'path' };
+const FILE_READ_TOOLS = { Read: 'file_path', read: 'path', read_file: 'path' };
 // Older opencode releases name the path filePath.
 const pathArg = (args, field) => args?.[field] ?? args?.filePath;
 const FILE_EDIT_TOOLS = {
    Edit: { path: 'file_path', from: 'old_string', to: 'new_string', all: 'replace_all' },
-   edit: { path: 'path', from: 'oldString', to: 'newString', all: 'replaceAll' }
+   edit: { path: 'path', from: 'oldString', to: 'newString', all: 'replaceAll' },
+   edit_file: { path: 'path', from: 'find', to: 'replace', all: 'replace_all' }
 };
 const SHELL_TOOLS = { Bash: 'command', bash: 'command', exec_command: 'cmd', shell: 'command' };
 // Tools known not to change files; any other unknown tool clears the file history.
@@ -1378,6 +1482,36 @@ const APPEND_INTENT_RE = /\b(add|append|insert)\b/i;
 const OVERWRITE_INTENT_RE = /\b(overwrite|replace|rewrite|reset|clear|empty|update|change|set|bump|modify|fix|rename|refactor)\b/i;
 const READ_LINE_LIMIT = 2000;
 
+// One shell word naming a path: single-quoted, double-quoted without expansions, or bare without globs.
+const SHELL_PATH = "(?:'[^'\\n]+'|\"[^\"\\n$\\u0060\\\\]+\"|[^\\s'\"|;&<>$\\u0060\\\\*?]+)";
+const unquote = path => path.replace(/^(['"])([\s\S]*)\1$/, '$2');
+
+// "cat <file>" alone reads that file.
+function shellCatPath(cmd) {
+   const match = String(cmd || '').match(new RegExp(`^\\s*cat\\s+(${SHELL_PATH})\\s*$`));
+   return match ? unquote(match[1]) : null;
+}
+
+// "rm [-f] <files>" alone only removes those files.
+function shellRemovedPaths(cmd) {
+   const match = String(cmd || '').match(new RegExp(`^\\s*rm(?:\\s+-f)?((?:\\s+${SHELL_PATH})+)\\s*$`));
+   if (!match) return null;
+   const paths = match[1].match(new RegExp(SHELL_PATH, 'g')).map(unquote);
+   return paths.some(path => path.startsWith('-')) ? null : paths;
+}
+
+// The stdout of a successful shell call; Codex wraps it as "Process exited with code 0 ... Output:\n".
+function shellOutput(result, isError) {
+   const text = String(result || '');
+   if (isError || /tokens? truncated|\[truncated|\.\.\.\[/.test(text)) return undefined;
+   const codex = text.match(/^Chunk ID:[\s\S]*?\nProcess exited with code (\d+)\n[\s\S]*?\nOutput:\n([\s\S]*)$/);
+   if (codex) return codex[1] === '0' ? codex[2].replace(/\n$/, '') : undefined;
+   if (/^\s*(<tool_use_error>|error\b|\{\s*"error"\s*:|Exit code [1-9])/i.test(text) || /No such file or directory/.test(text)) return undefined;
+   // Muse and other harnesses wrap output in JSON; only plain stdout is trusted.
+   if (/^\s*\{[\s\S]*\}\s*$/.test(text)) return undefined;
+   return text.replace(/\n$/, '');
+}
+
 function shellMayWrite(cmd) {
    const stripped = String(cmd || '').replace(/\d*>&\d+/g, '').replace(/\d*>{1,2}\s*\/dev\/null\b/g, '');
    return SHELL_MUTATION_RE.test(stripped);
@@ -1386,7 +1520,7 @@ function shellMayWrite(cmd) {
 function findCwd(texts) {
    for (const text of texts) {
       const t = String(text || '');
-      const match = t.match(/<cwd>\s*([^<\n]+?)\s*<\/cwd>/) || t.match(/working directory:\s*(\/\S+)/i);
+      const match = t.match(/<cwd>\s*([^<\n]+?)\s*<\/cwd>/) || t.match(/(?:working directory|workspace root):\s*(\/\S+)/i);
       if (match) return match[1];
    }
    return '';
@@ -1411,12 +1545,15 @@ function lookupFile(history, path) {
    return key && history?.files ? history.files.get(key) : undefined;
 }
 
-// Claude Code numbers lines as "     1\t"; opencode as "1: " under a "Read file ..., lines 1-N" header.
+// Claude Code numbers lines as "     1\t"; opencode as "1: " under a "Read file ..., lines 1-N" header;
+// Muse as "1|" under a "Read text file `...`." header.
 function numberedToText(text) {
    let body = String(text || '').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').replace(/\n+$/, '');
    let marker = /^\s*\d+\t/;
    const header = body.match(/^Read file .*, lines 1-\d+\n/);
+   const museHeader = body.match(/^Read text file `[^`\n]*`\.\n/);
    if (header) { body = body.slice(header[0].length); marker = /^\d+: /; }
+   else if (museHeader) { body = body.slice(museHeader[0].length); marker = /^\d+\|/; }
    const lines = body.split('\n');
    if (!body || lines.length >= READ_LINE_LIMIT || !lines.every(line => marker.test(line))) return undefined;
    // A read that starts past line 1 is partial.
@@ -1449,7 +1586,17 @@ function knownFiles(messages, cwd) {
       const args = call.args;
       const shellField = SHELL_TOOLS[call.name];
       if (shellField) {
-         if (shellMayWrite(args[shellField])) files.clear();
+         const cmd = String(args[shellField] || '');
+         const read = shellCatPath(cmd);
+         const removed = shellRemovedPaths(cmd);
+         if (read) {
+            const text = shellOutput(result, message.is_error);
+            if (typeof text === 'string') set(read, text);
+         } else if (removed) {
+            for (const path of removed) set(path, undefined);
+         } else if (shellMayWrite(cmd)) {
+            files.clear();
+         }
          continue;
       }
       const readField = FILE_READ_TOOLS[call.name];
@@ -1500,7 +1647,55 @@ function toolHistory(messages, system) {
    const list = Array.isArray(messages) ? messages : [];
    const texts = [system, ...list.filter(m => m?.role === 'system' || m?.role === 'user').map(m => typeof m.content === 'string' ? m.content : getMessageTextContent(m.content))];
    const cwd = findCwd(texts);
-   return { cwd, files: knownFiles(list, cwd), request: latestUserRequest(list) };
+   return { cwd, files: knownFiles(list, cwd), touched: touchedFiles(list, cwd), request: latestUserRequest(list) };
+}
+
+// Paths any earlier read, write or edit call named, whatever its result.
+function touchedFiles(messages, cwd) {
+   const keys = new Set();
+   for (const message of messages) {
+      if (message?.role !== 'assistant' || !Array.isArray(message.tool_calls)) continue;
+      for (const call of message.tool_calls) {
+         const name = call?.function?.name;
+         const field = FILE_READ_TOOLS[name] || FILE_WRITE_TOOLS[name]?.[0] || FILE_EDIT_TOOLS[name]?.path;
+         if (!field) continue;
+         const key = fileKey(pathArg(normalizeToolArguments(call.function.arguments), field), cwd);
+         if (key) keys.add(key);
+      }
+   }
+   return keys;
+}
+
+const CHANGE_INTENT_RE = /\b(update|change|modify|fix|rename|refactor|edit|extend|improve)\b/i;
+const NEW_FILE_INTENT_RE = /\b(create|new file|overwrite|rewrite|from scratch)\b/i;
+
+// A whole-file write to a file the user asked to change, before it was ever read, would replace
+// the file with only the new part. The call becomes a read of that file instead.
+function readBeforeWrite(name, args, toolContext) {
+   const fields = FILE_WRITE_TOOLS[name];
+   const history = toolContext?.history;
+   if (!fields || !history || !args) return null;
+   const path = pathArg(args, fields[0]);
+   const file = baseName(path);
+   const request = history.request || '';
+   if (!file || !request.includes(file) || NEW_FILE_INTENT_RE.test(request)) return null;
+   // "add X to app.py" changes app.py; "add notes.txt" creates it.
+   const escaped = file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+   const into = new RegExp(`\\b(?:to|in|into|inside|within)\\s+(?:the\\s+)?(?:file\\s+)?[\`'"]?(?:\\S*\\/)?${escaped}`, 'i');
+   if (!CHANGE_INTENT_RE.test(request) && !(APPEND_INTENT_RE.test(request) && into.test(request))) return null;
+   const key = fileKey(path, history.cwd);
+   if (!key || history.files?.has(key) || history.touched?.has(key)) return null;
+   const read = (toolContext.tools || []).find(t => FILE_READ_TOOLS[t.originalName]);
+   if (!read) {
+      // Without a read tool the file is shown with cat, which the history then records as a read.
+      const shell = (toolContext.tools || []).find(t => SHELL_TOOLS[t.originalName]);
+      if (!shell) return null;
+      return { name: shell.originalName, arguments: { [SHELL_TOOLS[shell.originalName]]: `cat '${String(path).replace(/'/g, `'\\''`)}'` } };
+   }
+   const props = read.parameters?.properties || {};
+   let field = FILE_READ_TOOLS[read.originalName];
+   if (!(field in props) && 'filePath' in props) field = 'filePath';
+   return { name: read.originalName, arguments: { [field]: path } };
 }
 
 // Plain-text files have no escape syntax, so one literal \n is already a mistake there.
@@ -1537,7 +1732,23 @@ function forceUnescape(value) {
 }
 
 // Line numbers copied from a Read result; only trusted once the stripped text is found in the file.
-const READ_LINE_NUMBER_RE = /^[ \t]*\d+(?:\t|: |\u2192| )/;
+const READ_LINE_NUMBER_RE = /^[ \t]*\d+(?:\t|: |\u2192|\|| )/;
+
+// A whole write copied from a Read result numbers every line 1, 2, 3, ...; the numbers are dropped.
+// "1: " is left alone: YAML and similar files really start lines that way.
+function stripWholeLineNumbers(text) {
+   const lines = text.replace(/\n+$/, '').split('\n');
+   if (lines.length < 2) return text;
+   const marker = lines[0].match(/^[ \t]*1(\t|\u2192|\|)/);
+   if (!marker) return text;
+   const re = new RegExp(`^[ \\t]*(\\d+)${marker[1] === '|' ? '\\|' : marker[1]}`);
+   for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(re);
+      if (!m || Number(m[1]) !== i + 1) return text;
+   }
+   const trailing = text.match(/\n*$/)[0];
+   return lines.map(line => line.replace(re, '')).join('\n') + trailing;
+}
 
 function stripReadLineNumbers(text) {
    const lines = text.split('\n');
@@ -1651,7 +1862,7 @@ function repairFileArgs(name, args, history) {
    const known = edit && history ? lookupFile(history, pathArg(out, edit.path)) : undefined;
    const minCount = typeof known === 'string' && !known.includes('\\n') && typeof out[edit.from] === 'string' && !out[edit.from].includes('\\n') ? 1 : 2;
    if (edit && typeof out[edit.to] === 'string') out = { ...out, [edit.to]: unescapeFlatText(out[edit.to], plainText, minCount) };
-   if (writeFields && typeof out[writeFields[1]] === 'string') out = { ...out, [writeFields[1]]: unescapeFlatText(out[writeFields[1]], plainText) };
+   if (writeFields && typeof out[writeFields[1]] === 'string') out = { ...out, [writeFields[1]]: stripWholeLineNumbers(unescapeFlatText(out[writeFields[1]], plainText)) };
    if (!history) return out;
 
    // old_string is only unescaped when the file shows the escaped form is wrong and the unescaped one matches.
@@ -1691,6 +1902,12 @@ function repairFileArgs(name, args, history) {
       }
    }
 
+   if (edit && typeof out[edit.to] === 'string') {
+      const current = lookupFile(history, pathArg(out, edit.path));
+      const fixed = dropRepeatedTail(current, out[edit.from], closeDocstrings(out[edit.from], out[edit.to]));
+      if (fixed !== out[edit.to]) out = { ...out, [edit.to]: fixed };
+   }
+
    if (edit && out[edit.from] === '' && typeof out[edit.to] === 'string' && out[edit.to].trim()) {
       const current = lookupFile(history, pathArg(out, edit.path));
       if (typeof current !== 'string' || !current.trim()) return out;
@@ -1716,6 +1933,50 @@ function repairFileArgs(name, args, history) {
       return { ...out, [contentField]: current.replace(/\n*$/, '\n') + next.replace(/^\n+/, '') };
    }
    return out;
+}
+
+// Verbs that ask for a file to be created or changed. A request that starts as a question or a
+// "run/show/read ..." and has none of them never needs a write; the model otherwise sometimes invents file content.
+const WRITE_REQUEST_RE = /\b(create|write|add|append|insert|update|change|modify|fix|rename|refactor|edit|make|generate|save|put|replace|delete|remove|set|implement|build|bump|convert|move|copy|format|clean|improve|extend|translate|document|comment|correct|patch|apply|undo|revert|restore|reset|overwrite|rewrite|init|initialize|setup|scaffold|configure|install|prepend|swap|sort|split|merge|rename)\b/i;
+
+const READ_ONLY_START_RE = /^\s*(what|how many|how much|why|does|do|is|are|which|who|where|when|show|list|tell|explain|summari[sz]e|read|run|count|describe|view|find|search)\b/i;
+
+function readOnlyRequest(name, history) {
+   if (!FILE_WRITE_TOOLS[name] && !FILE_EDIT_TOOLS[name]) return false;
+   const request = String(history?.request || '').trim();
+   return READ_ONLY_START_RE.test(request) && !WRITE_REQUEST_RE.test(request);
+}
+
+function writeUnchanged(name, args, history) {
+   const fields = FILE_WRITE_TOOLS[name];
+   if (!fields || !history || !args) return false;
+   const content = args[fields[1]];
+   const current = lookupFile(history, pathArg(args, fields[0]));
+   return typeof content === 'string' && typeof current === 'string' && content.replace(/\n+$/, '') === current.replace(/\n+$/, '');
+}
+
+// A docstring opened with three quotes but closed with one is closed with three.
+function closeDocstrings(from, to) {
+   const count = text => (String(text || '').match(/"""/g) || []).length;
+   if (count(to) % 2 === 0 || count(from) % 2 !== 0) return to;
+   return to.replace(/^([ \t]*"""[^"\n]*[^"\n\s])"[ \t]*$/m, '$1"""');
+}
+
+// An insertion (new text starts with old text) that repeats the lines already following old text
+// would duplicate them, such as a docstring edit that also repeats the function body.
+function dropRepeatedTail(file, from, to) {
+   if (typeof file !== 'string' || typeof from !== 'string' || !from.trim() || !to.startsWith(from)) return to;
+   const at = file.indexOf(from);
+   if (at === -1 || file.indexOf(from, at + 1) !== -1) return to;
+   const following = file.slice(at + from.length).replace(/^\n/, '').split('\n');
+   const added = to.slice(from.length).split('\n');
+   for (let k = Math.min(following.length, added.length - 1); k >= 1; k--) {
+      const tail = added.slice(-k);
+      if (!tail.every((line, i) => line.trim() && line.trim() === following[i].trim())) continue;
+      const kept = added.slice(0, -k).join('\n');
+      return kept.trim() ? from + kept : to;
+   }
+   return to;
 }
 
 // An edit whose result is already in the file would apply a second time (sub -> subtract -> subtracttract).
@@ -1768,14 +2029,21 @@ function finalizeToolCalls(result, toolContext) {
       if (!def || !def.parameters) return call;
       const isString = typeof call.arguments === 'string';
       const parsed = isString ? normalizeToolArguments(call.arguments) : (call.arguments ?? {});
-      const fixed = repairFileArgs(call.name, repairKnownToolArgs(call.name, coerceToolArgs(parsed, def.parameters)), toolContext?.history);
+      const fixed = repairFileArgs(call.name, fillShellDescription(call.name, repairKnownToolArgs(call.name, coerceToolArgs(aliasFileArgs(call.name, parsed, def.parameters), def.parameters)), def.parameters), toolContext?.history);
       const error = schemaError(fixed, visibleParameters(call.name, def.parameters));
       const edit = FILE_EDIT_TOOLS[call.name];
       if (error) argError = { reason: 'invalid_arguments', toolName: call.name, error };
       else if (edit && typeof fixed[edit.from] === 'string' && fixed[edit.from] === fixed[edit.to]) {
          argError = { reason: 'invalid_arguments', toolName: call.name, error: `${edit.from} and ${edit.to} are identical, so the edit changes nothing` };
+      } else if (readOnlyRequest(call.name, toolContext?.history)) {
+         argError = { reason: 'read_only_request', toolName: call.name, file: pathArg(fixed, (FILE_WRITE_TOOLS[call.name]?.[0]) || FILE_EDIT_TOOLS[call.name]?.path) };
+      } else if (writeUnchanged(call.name, fixed, toolContext?.history)) {
+         argError = { reason: 'write_unchanged', toolName: call.name, file: pathArg(fixed, FILE_WRITE_TOOLS[call.name][0]) };
       } else if (editAlreadyApplied(call.name, fixed, toolContext?.history)) {
          argError = { reason: 'edit_already_applied', toolName: call.name, file: pathArg(fixed, edit.path), text: fixed[edit.to] };
+      } else {
+         const read = readBeforeWrite(call.name, fixed, toolContext);
+         if (read) return { ...call, name: read.name, arguments: isString ? JSON.stringify(read.arguments) : read.arguments };
       }
       return { ...call, arguments: isString ? JSON.stringify(fixed) : fixed };
    });
@@ -3238,7 +3506,38 @@ function parseWriteFileCommand(cmd) {
    return { path: match[1].replace(/'\\''/g, "'"), content: match[3] };
 }
 
+// Flattens function tools, including those grouped in a namespace tool.
+// A namespaced tool keeps its bare name unless another tool already uses it.
+function responsesToolList(tools) {
+   const list = [];
+   for (const t of Array.isArray(tools) ? tools : []) {
+      if (!t || typeof t !== 'object') continue;
+      if (t.type === 'function' && typeof t.name === 'string') {
+         list.push({ name: t.name, namespace: null, tool: t });
+      } else if (t.type === 'namespace' && typeof t.name === 'string' && Array.isArray(t.tools)) {
+         for (const sub of t.tools) {
+            if (sub && sub.type === 'function' && typeof sub.name === 'string') list.push({ name: sub.name, namespace: t.name, tool: sub });
+         }
+      }
+   }
+   const counts = new Map();
+   for (const entry of list) counts.set(entry.name, (counts.get(entry.name) || 0) + 1);
+   for (const entry of list) {
+      entry.modelName = entry.namespace && counts.get(entry.name) > 1 ? `${entry.namespace}.${entry.name}` : entry.name;
+   }
+   return list;
+}
+
+// Maps a client tool name (bare, dotted or with a namespace field) to the name the model sees.
+function modelToolName(name, namespace, toolList) {
+   const full = typeof namespace === 'string' && namespace && !name.startsWith(`${namespace}.`) ? `${namespace}.${name}` : name;
+   const hit = toolList.find(e => e.namespace && `${e.namespace}.${e.name}` === full)
+      || toolList.find(e => e.modelName === name);
+   return hit ? hit.modelName : name;
+}
+
 function responsesToChatBody(body) {
+   const toolList = responsesToolList(body.tools);
    const messages = [];
    const instructions = typeof body.instructions === 'string' ? [body.instructions]
       : Array.isArray(body.instructions) ? body.instructions.map(item => typeof item === 'string' ? item : responsesContentText(item?.content))
@@ -3261,7 +3560,7 @@ function responsesToChatBody(body) {
          messages.push({ role, content: text });
       } else if (type === 'function_call') {
          if (typeof item.name !== 'string' || !item.name.trim()) continue;
-         let name = item.name;
+         let name = modelToolName(item.name, item.namespace, toolList);
          let args = typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments || {});
          if (name === 'exec_command') {
             const write = parseWriteFileCommand(normalizeToolArguments(args).cmd);
@@ -3281,19 +3580,15 @@ function responsesToChatBody(body) {
       }
    }
 
-   // Only plain function tools are kept.
-   const tools = Array.isArray(body.tools)
-      ? body.tools
-         .filter(t => t && t.type === 'function' && typeof t.name === 'string')
-         .map(t => ({ type: 'function', function: { name: t.name, description: t.description || '', parameters: t.parameters || { type: 'object', properties: {} } } }))
-      : [];
+   // Only function tools are kept; namespace tools are flattened.
+   const tools = toolList.map(({ modelName, tool }) => ({ type: 'function', function: { name: modelName, description: tool.description || '', parameters: tool.parameters || { type: 'object', properties: {} } } }));
 
    const names = new Set(tools.map(t => t.function.name));
    if (names.has('exec_command') && !names.has('write_file')) tools.push(WRITE_FILE_TOOL);
 
    let toolChoice = body.tool_choice;
    if (toolChoice && typeof toolChoice === 'object' && toolChoice.type === 'function' && toolChoice.name) {
-      toolChoice = { type: 'function', function: { name: toolChoice.name } };
+      toolChoice = { type: 'function', function: { name: modelToolName(toolChoice.name, toolChoice.namespace, toolList) } };
    } else if (toolChoice !== 'none' && toolChoice !== 'required') {
       toolChoice = undefined;
    }
@@ -3307,7 +3602,7 @@ function responsesToChatBody(body) {
    return chatBody;
 }
 
-function chatResultToResponsesOutput(chat, clientHasWriteFile = true) {
+function chatResultToResponsesOutput(chat, clientHasWriteFile = true, toolList = []) {
    const message = chat?.choices?.[0]?.message || {};
    const output = [];
    const text = typeof message.content === 'string' && message.content.trim() ? message.content : '';
@@ -3329,14 +3624,17 @@ function chatResultToResponsesOutput(chat, clientHasWriteFile = true) {
          name = 'exec_command';
          args = JSON.stringify({ cmd: writeFileCommand(path, content) });
       }
-      output.push({
+      const entry = toolList.find(e => e.modelName === name);
+      const item = {
          type: 'function_call',
          id: `fc_${Math.random().toString(36).slice(2, 12)}`,
          call_id: call.id || `call_${Math.random().toString(36).slice(2, 12)}`,
-         name,
+         name: entry ? entry.name : name,
          arguments: args,
          status: 'completed'
-      });
+      };
+      if (entry?.namespace) item.namespace = entry.namespace;
+      output.push(item);
    }
    return output;
 }
@@ -3568,8 +3866,8 @@ async function handleOpenAIResponses(req, env) {
       return responsesStream({ ...responseObj, status: 'failed', error: { code: 'server_error', message } });
    }
 
-   const clientTools = Array.isArray(body.tools) ? body.tools : [];
-   responseObj.output = chatResultToResponsesOutput(chat, clientTools.some(t => t?.type === 'function' && t?.name === 'write_file'));
+   const toolList = responsesToolList(body.tools);
+   responseObj.output = chatResultToResponsesOutput(chat, toolList.some(e => e.name === 'write_file'), toolList);
    responseObj.usage = responsesUsage(chat);
    if (chat?.choices?.[0]?.finish_reason === 'length') {
       responseObj.status = 'incomplete';
@@ -3705,7 +4003,8 @@ async function handleChatJimmyRoute(req, env) {
       return handleHealthRequest();
    }
 
-   if ((path === '/v1/models' || path === '/models' || path === '/api/models') && req.method === 'GET') {
+   // Some clients list models under their own prefix, such as /muse-code/models.
+   if ((path === '/v1/models' || /^\/(?:[\w.-]+\/)?models$/.test(path)) && req.method === 'GET') {
       return handleModelsRequest();
    }
 
